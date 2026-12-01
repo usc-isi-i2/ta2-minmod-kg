@@ -93,9 +93,10 @@ if [[ "$MODE" == "compare" ]]; then
   echo
   echo "What the reprojection fix (#108) should do, if 'before' predates it:"
   echo "  lat_out_of_range_merged     24,818 -> 1   (Tagaung Taung is swapped in"
-  echo "                                             the source JSON; needs a manual"
-  echo "                                             fix in ta2-minmod-data, not code)"
+  echo "                                             the source JSON; data/corrections/"
+  echo "                                             site.csv fixes it)"
   echo "  lat_out_of_range_raw        31,109 -> 1   (the same record)"
+  echo "                              1 -> 0 with the site corrections list (merge-v112)"
   echo "  merged_entities_total        UNCHANGED     <- if this moves, something is wrong"
   echo "  raw_sites_total              UNCHANGED     <- same"
   echo
@@ -126,7 +127,7 @@ mkdir -p "$OUT"
 echo "=== $MODE  ($(date -u '+%Y-%m-%dT%H:%M:%SZ')) ==="
 
 # 1. Environment. The merge-cache filename is the single most diagnostic fact
-#    here: if "after" does not list merge-v111, the merge was skipped and the
+#    here: if "after" does not list merge-v112, the merge was skipped and the
 #    numbers below cannot have changed.
 {
   echo "timestamp_utc      $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -186,7 +187,7 @@ SQL
 
 # 3. Full output of the committed acceptance queries, for the record.
 echo
-for q in problem1_latitude_range problem2_state_country_conflict problem4_nad27_spotcheck ; do
+for q in problem1_latitude_range problem2_state_country_conflict problem4_nad27_spotcheck problem6_site_corrections ; do
   f="$SQL_DIR/$q.sql"
   if [[ ! -f "$f" ]]; then
     echo "SKIP $q.sql (not found at $f — set SQL_DIR=<dir holding the .sql files>)" \

@@ -52,5 +52,6 @@ jobs:
             tests/etl/test_geochem_drop.py \
             tests/services/test_paper_jsonld.py \
             tests/misc/test_commodity_corrections.py \
+            tests/misc/test_site_corrections.py \
             tests/misc/test_state_repair.py \
             -v --no-cov
