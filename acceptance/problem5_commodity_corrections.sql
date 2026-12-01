@@ -35,8 +35,8 @@ listed (sort, source_id, observed, qid, metric, expected) AS (
     (111, 'https://www.deq.nc.gov/about/divisions/energy-mineral-and-land-resources/nc-geological-survey', 'Construc', 'Q537', 'raw: NC Construc -> Cobalt', '0 (before 980)'),
     (112, 'https://www.deq.nc.gov/about/divisions/energy-mineral-and-land-resources/nc-geological-survey', 'Metal', 'Q581', 'raw: NC Metal -> Nonmetal', '0 (before 76)'),
     (113, 'https://www.deq.nc.gov/about/divisions/energy-mineral-and-land-resources/nc-geological-survey', 'Halloysite', 'Q10004', 'raw: NC Halloysite -> Alunite', '0 (before 1)'),
-    (121, 'http://www.oregongeology.org', 'SC', 'Q607', 'raw: Oregon SC -> Scandium', '2 (before 7,076; left: sand and gravel | SC)'),
-    (122, 'http://www.oregongeology.org', 'S', 'Q633', 'raw: Oregon S -> Sulfur', '12 (before 2,349; left: 11 stone | crushed | S | G + Last Chance)'),
+    (121, 'http://www.oregongeology.org', 'SC', 'Q607', 'raw: Oregon SC -> Scandium', '0 (before 7,076; 2 until the sand and gravel | SC row)'),
+    (122, 'http://www.oregongeology.org', 'S', 'Q633', 'raw: Oregon S -> Sulfur', '1 (before 2,349; the Last Chance Sulfur Mine keeper)'),
     (123, 'http://www.oregongeology.org', 'CS', 'Q591', 'raw: Oregon CS -> Cesium', '0 (before 6)'),
     (124, 'http://www.oregongeology.org', 'SD', 'Q655', 'raw: Oregon SD -> Sand', '0 (before 41)')
 ),
@@ -58,8 +58,8 @@ raw AS MATERIALIZED (
 merged (sort, qid, metric, expected) AS (
     VALUES
     (201, 'Q609', 'merged sites listing Strontium (Q609)', '393 (before 46,612)'),
-    (202, 'Q607', 'merged sites listing Scandium (Q607)', '51 (before 2,998)'),
-    (203, 'Q633', 'merged sites listing Sulfur (Q633)', '1,837 (before 4,174)'),
+    (202, 'Q607', 'merged sites listing Scandium (Q607)', 'about 49 (before 2,998; 51 until the 2 Oregon SC rows)'),
+    (203, 'Q633', 'merged sites listing Sulfur (Q633)', 'about 1,826 (before 4,174; 1,837 until the 11 Oregon S rows)'),
     (204, 'Q537', 'merged sites listing Cobalt (Q537)', '3,062 (before 4,042)'),
     (205, 'Q591', 'merged sites listing Cesium (Q591)', '36 (before 42)'),
     (206, 'Q655', 'merged sites listing Sand (Q655)', '647 (before 688)'),
