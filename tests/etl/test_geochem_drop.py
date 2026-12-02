@@ -8,8 +8,9 @@ from pathlib import Path
 import httpx
 import pytest
 from minmodkg.etl import geochem_drop
-from minmodkg.etl.geochem_catalog import CatalogEntry, DocCatalog
+from minmodkg.etl.geochem_catalog import CatalogEntry, DocCatalog, LocalCatalog
 from minmodkg.etl.geochem_drop import cited_supplements, extract, scan
+from minmodkg.etl.geochem_refresh import print_drop
 
 
 def write_paper(root: Path, paper_id: str, doi: str | None, **extra) -> Path:
@@ -212,3 +213,48 @@ def test_doc_catalog_downloads_and_unpacks(tmp_path):
 
     missing = catalog.fetch("10.1/none")
     assert missing.pdf is None and missing.files == []
+
+
+def test_local_catalog_reads_the_doc_server_index(tmp_path):
+    journals = tmp_path / "journals"
+    folder = journals / "Econ Geol/2019/doi.org_10.1_ono"
+    pdf = touch(folder / "ono.pdf", "doi 10.1/ono")
+    t1 = touch(folder / "Supplementary_Files/t1.xlsx")
+    touch(folder / "Supplementary_Files/.DS_Store")
+    meta = touch(folder / "paper_metadata.yaml")
+    index = touch(
+        tmp_path / "doi_catalog.json",
+        json.dumps(
+            {
+                "dois": {
+                    "10.1_ono": {
+                        "pdf": "Econ Geol/2019/doi.org_10.1_ono/ono.pdf",
+                        "metadata": [
+                            "Econ Geol/2019/doi.org_10.1_ono/Supplementary_Files",
+                            "Econ Geol/2019/doi.org_10.1_ono/paper_metadata.yaml",
+                        ],
+                    }
+                }
+            }
+        ),
+    )
+    catalog = LocalCatalog(index, journals)
+
+    assert catalog.fetch("10.1/ONO") == CatalogEntry(pdf, [t1, meta])
+    assert catalog.fetch("10.1/none") == CatalogEntry()
+
+    write_paper(tmp_path / "drop", "2019_Ono_etal", "10.1/ono", source="supp:t1.xlsx")
+    (b,) = scan(tmp_path / "drop", catalog=catalog).bundles
+    assert b.pdf == pdf and b.supplements == [t1]
+
+
+def test_report_names_papers_without_a_workbook(tmp_path, capsys):
+    write_paper(tmp_path, "2019_Ono_etal", "10.1/ono")
+    write_paper(tmp_path, "2025_Woje", None)
+    touch(tmp_path / "extraction_2025_Woje.xlsx")
+
+    print_drop(scan(tmp_path))
+
+    assert (
+        "1 papers have no extraction workbook: 2019_Ono_etal" in capsys.readouterr().out
+    )

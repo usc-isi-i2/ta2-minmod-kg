@@ -29,7 +29,7 @@ from typing import Annotated, Optional
 
 import httpx
 import typer
-from minmodkg.etl.geochem_catalog import DocCatalog
+from minmodkg.etl.geochem_catalog import DocCatalog, LocalCatalog
 from minmodkg.etl.geochem_drop import Drop, PaperBundle, extract, scan
 
 QUERIES = Path(__file__).parent / "queries"
@@ -165,6 +165,13 @@ def print_drop(drop: Drop) -> None:
             f"  {b.paper_id}: {len(b.missing_supplements)} cited supplements "
             f"not in the drop, e.g. {b.missing_supplements[0]}"
         )
+    no_workbook = [b.paper_id for b in drop.bundles if not b.workbook]
+    if no_workbook:
+        typer.secho(
+            f"  {len(no_workbook)} papers have no extraction workbook: "
+            + ", ".join(no_workbook),
+            fg="yellow",
+        )
 
 
 def back_up(stack: Stack, backup_dir: Path) -> None:
@@ -276,10 +283,15 @@ def check(
     env_file: Path,
     use_catalog: bool,
     cache_dir: Path,
+    local: Optional[tuple[Path, Path]],
 ) -> Drop:
     typer.echo(f"Checking {drop_dir}")
     catalog = None
-    if use_catalog:
+    if use_catalog and local:
+        index, journals_dir = local
+        typer.echo(f"Looking papers up in {index}, files under {journals_dir}")
+        catalog = LocalCatalog(index, journals_dir)
+    elif use_catalog:
         env = read_env(env_file) if env_file.exists() else {}
         if not env.get("DOC_SERVER_USER"):
             raise typer.BadParameter(
@@ -314,14 +326,25 @@ def main(
     catalog: Annotated[
         bool, typer.Option(help="Look PDFs and supplements up on the doc server")
     ] = True,
+    catalog_index: Annotated[
+        Optional[Path],
+        typer.Option(help="The doc server's saved catalog, to read files in place"),
+    ] = None,
+    journals_dir: Annotated[
+        Optional[Path],
+        typer.Option(help="The doc server's journals dir, with --catalog-index"),
+    ] = None,
     yes: Annotated[bool, typer.Option("--yes", help="Don't ask to confirm")] = False,
 ):
+    if (catalog_index is None) != (journals_dir is None):
+        raise typer.BadParameter("pass --catalog-index and --journals-dir together")
+    local = (catalog_index, journals_dir) if catalog_index and journals_dir else None
     backup_dir = backup_root / datetime.now().strftime("%Y-%m-%d_%H%M%S")
     if check_only:
         with tempfile.TemporaryDirectory() as tmp:
-            check(drop_dir, exclude, env_file, catalog, Path(tmp))
+            check(drop_dir, exclude, env_file, catalog, Path(tmp), local)
         return
-    drop = check(drop_dir, exclude, env_file, catalog, backup_dir / "catalog")
+    drop = check(drop_dir, exclude, env_file, catalog, backup_dir / "catalog", local)
     if not drop.bundles:
         raise typer.BadParameter(f"no papers to load in {drop_dir}")
 
