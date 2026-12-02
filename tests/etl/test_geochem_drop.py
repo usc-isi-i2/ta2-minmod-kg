@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import io
 import json
 import zipfile
 from pathlib import Path
 
+import httpx
 import pytest
 from minmodkg.etl import geochem_drop
+from minmodkg.etl.geochem_catalog import CatalogEntry, DocCatalog
 from minmodkg.etl.geochem_drop import cited_supplements, extract, scan
 
 
@@ -132,3 +135,80 @@ def test_supplement_inside_an_archive(tmp_path):
     assert b.archived == [(archive, "Supplementary Data/Table S2.xlsx", cited)]
     extract(archive, "Supplementary Data/Table S2.xlsx", tmp_path / "out" / cited)
     assert (tmp_path / "out" / cited).read_text() == "sheet bytes"
+
+
+class FakeCatalog:
+    def __init__(self, entries: dict[str, CatalogEntry]):
+        self.entries = entries
+
+    def fetch(self, doi: str) -> CatalogEntry:
+        return self.entries.get(doi, CatalogEntry())
+
+
+def test_catalog_first_then_drop(tmp_path):
+    doc = {"tables": [{"source": "supp:t1.xlsx"}, {"source": "supp:t2.xlsx"}]}
+    write_paper(tmp_path / "drop", "2019_Ono_etal", "10.1/ono", **doc)
+    write_paper(tmp_path / "drop", "2025_Woje", None, source="supp:t3.xlsx")
+    drop_pdf = touch(tmp_path / "drop/2019_Ono_etal.pdf", "10.1/ono")
+    touch(tmp_path / "drop/t1.xlsx")
+    drop_t2 = touch(tmp_path / "drop/t2.xlsx")
+    drop_t3 = touch(tmp_path / "drop/t3.xlsx")
+    cat_pdf = touch(tmp_path / "cat/10.1_ono.pdf", "doi 10.1/ono")
+    cat_t1 = touch(tmp_path / "cat/Supplementary_Files/t1.xlsx")
+    catalog = FakeCatalog({"10.1/ono": CatalogEntry(cat_pdf, [cat_t1])})
+
+    found = {b.paper_id: b for b in scan(tmp_path / "drop", catalog=catalog).bundles}
+
+    ono = found["2019_Ono_etal"]
+    assert ono.pdf == cat_pdf and ono.pdf != drop_pdf
+    assert ono.supplements == [cat_t1, drop_t2]
+    assert ono.from_catalog == ["10.1_ono.pdf", "t1.xlsx"]
+    assert found["2025_Woje"].supplements == [drop_t3]
+    assert found["2025_Woje"].from_catalog == []
+
+
+def test_catalog_pdf_that_fails_the_check_falls_back_to_the_drop(tmp_path):
+    write_paper(tmp_path / "drop", "2019_Ono_etal", "10.1/ono")
+    drop_pdf = touch(tmp_path / "drop/2019_Ono_etal.pdf", "10.1/ono")
+    cat_pdf = touch(tmp_path / "cat/10.1_ono.pdf", "some other paper")
+    catalog = FakeCatalog({"10.1/ono": CatalogEntry(cat_pdf)})
+
+    (b,) = scan(tmp_path / "drop", catalog=catalog).bundles
+
+    assert b.pdf == drop_pdf and b.from_catalog == []
+
+
+def test_doc_catalog_downloads_and_unpacks(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("paper_metadata.yaml", "doi: x")
+        zf.writestr("Supplementary_Files/t1.xlsx", "sheet")
+    requested = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        if request.url.path == "/doi/10.1/ono/pdf":
+            return httpx.Response(200, content=b"%PDF")
+        if request.url.path == "/doi/10.1/ono/supplementary":
+            return httpx.Response(200, content=buf.getvalue())
+        return httpx.Response(404)
+
+    client = httpx.Client(
+        base_url="http://docs", transport=httpx.MockTransport(handler)
+    )
+    catalog = DocCatalog(client, tmp_path)
+
+    entry = catalog.fetch("10.1/ono")
+    assert entry.pdf is not None and entry.pdf.read_bytes() == b"%PDF"
+    assert [
+        p.relative_to(tmp_path / "10.1_ono/supplementary").as_posix()
+        for p in entry.files
+    ] == [
+        "Supplementary_Files/t1.xlsx",
+        "paper_metadata.yaml",
+    ]
+    assert catalog.fetch("10.1/ono") is entry
+    assert len(requested) == 2
+
+    missing = catalog.fetch("10.1/none")
+    assert missing.pdf is None and missing.files == []
