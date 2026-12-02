@@ -4,8 +4,10 @@ A drop is a directory tree holding `geochem_<paper_id>.canonical.jsonld`
 files plus, anywhere below it, the papers' PDFs, the normalized
 `extraction_<paper_id>.xlsx` workbooks and the supplementary files the
 JSON-LD cites as `supp:<filename>`. A cited file may sit inside a .zip/.7z,
-cited as `<archive stem>_<member path with / as _>`. Nothing here touches a
-database, so a drop can be checked before anything is wiped.
+cited as `<archive stem>_<member path with / as _>`. Given the doc server's DOI
+catalog, a paper's PDF and supplements are looked up there first and in the
+drop after. Nothing here touches a database, so a drop can be checked before
+anything is wiped.
 """
 
 from __future__ import annotations
@@ -19,7 +21,10 @@ import zipfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from minmodkg.etl.geochem_catalog import DocCatalog
 
 CANONICAL_SUFFIX = ".canonical.jsonld"
 SUPPLEMENT_SUFFIXES = (".xlsx", ".xls", ".csv", ".tsv", ".docx", ".doc")
@@ -39,6 +44,8 @@ class PaperBundle:
     # (archive, member, cited name) for cited files still inside an archive
     archived: list[tuple[Path, str, str]] = field(default_factory=list)
     missing_supplements: list[str] = field(default_factory=list)
+    # names of the files that came from the doc server's catalog
+    from_catalog: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -195,7 +202,11 @@ def extract(archive: Path, member: str, target: Path) -> None:
             subprocess.run(cmd, stdout=out, check=True)
 
 
-def scan(drop_dir: Path, exclude: frozenset[str] = frozenset()) -> Drop:
+def scan(
+    drop_dir: Path,
+    exclude: frozenset[str] = frozenset(),
+    catalog: Optional[DocCatalog] = None,
+) -> Drop:
     files = [p for p in drop_dir.rglob("*") if p.is_file()]
     by_name: dict[str, list[Path]] = defaultdict(list)
     for path in sorted(files):
@@ -236,20 +247,34 @@ def scan(drop_dir: Path, exclude: frozenset[str] = frozenset()) -> Drop:
             doi=doi,
             title=clean(doc.get("paper_title")) or clean(doc.get("title")),
         )
+        entry = catalog.fetch(doi) if catalog and doi else None
         hints = [paper_id] + ([doi_key(doi)] if doi else [])
         pdf_names = [f"{paper_id}.pdf"] + ([f"{doi_key(doi)}.pdf"] if doi else [])
-        pdfs = [p for name in pdf_names for p in by_name.get(name, [])]
+        pdfs = [entry.pdf] if entry and entry.pdf else []
+        pdfs += [p for name in pdf_names for p in by_name.get(name, [])]
         if doi:
             pdfs += [p for p in files if p.suffix == ".pdf" and doi_key(doi) in p.parts]
         for pdf in dict.fromkeys(pdfs):
             status = texts.check(pdf, doi, bundle.title)
             if status in ACCEPTED:
                 bundle.pdf, bundle.pdf_status = pdf, status
+                if entry and pdf == entry.pdf:
+                    bundle.from_catalog.append(pdf.name)
                 break
             bundle.pdf_status = f"{status}: {pdf}"
         bundle.workbook = pick(by_name.get(f"extraction_{paper_id}.xlsx", []), hints)
+        catalog_files = {p.name: p for p in entry.files} if entry else {}
+        catalog_archives = archived_names(
+            [p for p in catalog_files.values() if p.suffix.lower() in (".zip", ".7z")]
+        )
         for name in cited_supplements(doc):
-            if found := pick(by_name.get(name, []), hints):
+            if name in catalog_files:
+                bundle.supplements.append(catalog_files[name])
+                bundle.from_catalog.append(name)
+            elif name in catalog_archives:
+                bundle.archived.append((*catalog_archives[name], name))
+                bundle.from_catalog.append(name)
+            elif found := pick(by_name.get(name, []), hints):
                 bundle.supplements.append(found)
             elif name in in_archives:
                 bundle.archived.append((*in_archives[name], name))

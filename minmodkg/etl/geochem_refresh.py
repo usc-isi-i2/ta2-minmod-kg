@@ -7,6 +7,8 @@ Postgres, Fuseki, the JSON-LD dir and the HMI files, wipe the GeoChem tables
 and the triple store, load the drop into MinMod with the GeoChem loader,
 upload every paper (JSON-LD, PDF, workbook, supplements) to a no-auth HMI,
 restart the services and print what was loaded and what was left out.
+PDFs and supplements come from the doc server's DOI catalog first and the
+drop after.
 User and entity tables are kept. Papers sharing a DOI or paper id are left
 out, as are any passed with --exclude.
 """
@@ -18,6 +20,7 @@ import json
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 from dataclasses import asdict
 from datetime import datetime
@@ -26,6 +29,7 @@ from typing import Annotated, Optional
 
 import httpx
 import typer
+from minmodkg.etl.geochem_catalog import DocCatalog
 from minmodkg.etl.geochem_drop import Drop, PaperBundle, extract, scan
 
 QUERIES = Path(__file__).parent / "queries"
@@ -133,7 +137,12 @@ class Stack:
 
 def print_drop(drop: Drop) -> None:
     with_pdf = [b for b in drop.bundles if b.pdf]
-    typer.echo(f"{len(drop.bundles)} papers to load, {len(with_pdf)} with a PDF")
+    catalog_pdfs = [b for b in with_pdf if b.pdf and b.pdf.name in b.from_catalog]
+    n_catalog_pdfs = len(catalog_pdfs)
+    typer.echo(
+        f"{len(drop.bundles)} papers to load, {len(with_pdf)} with a PDF "
+        f"({n_catalog_pdfs} from the doc server)"
+    )
     for paper_id, reason in drop.excluded.items():
         typer.secho(f"  excluded {paper_id}: {reason}", fg="yellow")
     if drop.without_doi:
@@ -145,7 +154,11 @@ def print_drop(drop: Drop) -> None:
             typer.echo(f"  PDF for {b.paper_id} has no text to check: {b.pdf}")
     n_files = sum(len(b.supplements) + len(b.archived) for b in drop.bundles)
     n_archived = sum(len(b.archived) for b in drop.bundles)
-    typer.echo(f"  {n_files} cited supplements found, {n_archived} of them in archives")
+    n_catalog = sum(len(b.from_catalog) for b in drop.bundles) - n_catalog_pdfs
+    typer.echo(
+        f"  {n_files} cited supplements found, {n_catalog} from the doc server, "
+        f"{n_archived} in archives"
+    )
     missing = [b for b in drop.bundles if b.missing_supplements]
     for b in missing:
         typer.echo(
@@ -156,7 +169,7 @@ def print_drop(drop: Drop) -> None:
 
 def back_up(stack: Stack, backup_dir: Path) -> None:
     typer.echo(f"Backing up to {backup_dir}")
-    backup_dir.mkdir(parents=True)
+    backup_dir.mkdir(parents=True, exist_ok=True)
     stack.pg_dump("minmod", backup_dir / "minmod.dump")
     stack.pg_dump("geochem", backup_dir / "geochem.dump")
     stack.fuseki_dump(backup_dir / "fuseki.nq.gz")
@@ -257,6 +270,32 @@ def counts(stack: Stack) -> dict[str, dict[str, int]]:
     }
 
 
+def check(
+    drop_dir: Path,
+    exclude: Optional[list[str]],
+    env_file: Path,
+    use_catalog: bool,
+    cache_dir: Path,
+) -> Drop:
+    typer.echo(f"Checking {drop_dir}")
+    catalog = None
+    if use_catalog:
+        env = read_env(env_file) if env_file.exists() else {}
+        if not env.get("DOC_SERVER_USER"):
+            raise typer.BadParameter(
+                f"set DOC_SERVER_USER and DOC_SERVER_PASSWORD in {env_file}, "
+                "or pass --no-catalog"
+            )
+        url = env.get("DOC_SERVER_URL", "https://web.minmod.isi.edu")
+        typer.echo(f"Looking papers up on {url}")
+        catalog = DocCatalog.connect(
+            url, env["DOC_SERVER_USER"], env.get("DOC_SERVER_PASSWORD", ""), cache_dir
+        )
+    drop = scan(drop_dir, frozenset(exclude or []), catalog)
+    print_drop(drop)
+    return drop
+
+
 @app.command()
 def main(
     drop_dir: Annotated[Path, typer.Argument(help="New extraction drop")],
@@ -272,13 +311,17 @@ def main(
     check_only: Annotated[
         bool, typer.Option(help="Only report what the drop holds")
     ] = False,
+    catalog: Annotated[
+        bool, typer.Option(help="Look PDFs and supplements up on the doc server")
+    ] = True,
     yes: Annotated[bool, typer.Option("--yes", help="Don't ask to confirm")] = False,
 ):
-    typer.echo(f"Checking {drop_dir}")
-    drop = scan(drop_dir, frozenset(exclude or []))
-    print_drop(drop)
+    backup_dir = backup_root / datetime.now().strftime("%Y-%m-%d_%H%M%S")
     if check_only:
+        with tempfile.TemporaryDirectory() as tmp:
+            check(drop_dir, exclude, env_file, catalog, Path(tmp))
         return
+    drop = check(drop_dir, exclude, env_file, catalog, backup_dir / "catalog")
     if not drop.bundles:
         raise typer.BadParameter(f"no papers to load in {drop_dir}")
 
@@ -299,7 +342,6 @@ def main(
             abort=True,
         )
 
-    backup_dir = backup_root / datetime.now().strftime("%Y-%m-%d_%H%M%S")
     stack.compose("stop", *SERVICES)
     back_up(stack, backup_dir)
 
