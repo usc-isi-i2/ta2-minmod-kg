@@ -6,6 +6,7 @@ from pathlib import Path
 
 from minmodkg.etl.geochem_drop import Drop, PaperBundle
 from minmodkg.etl.geochem_ingest import has_edits, needs_review, plan
+from minmodkg.etl.geochem_refresh import read_delivered, record_delivered
 from minmodkg.etl.geochem_watch import process, ready_drops
 
 
@@ -49,7 +50,7 @@ def test_plan_adds_replaces_and_holds_back(tmp_path):
     drop_dir = tmp_path / "drop"
     drop = Drop(
         bundles=[
-            bundle(drop_dir, "A", "10.1/a"),
+            bundle(drop_dir, "A", "10.1/a", deposits=[]),
             bundle(drop_dir, "B", "10.1/b"),
             bundle(drop_dir, "C", "10.1/c"),
             bundle(drop_dir, "D2", "10.1/d"),
@@ -122,3 +123,45 @@ def test_watcher_files_drops_by_outcome(tmp_path):
     assert (done["ok"] / "log.txt").read_text() == "ran ok\n"
     assert [d.name for d in (tmp_path / "inbox").iterdir()] == ["copying"]
     assert list((tmp_path / "processing").iterdir()) == []
+
+
+def test_identical_papers_are_left_alone(tmp_path):
+    loaded = tmp_path / "jsonld"
+    drop_dir = tmp_path / "drop"
+    b = bundle(drop_dir, "A", "10.1/a")
+    (loaded / b.jsonld.name).parent.mkdir(parents=True)
+    (loaded / b.jsonld.name).write_bytes(b.jsonld.read_bytes())
+
+    p = plan(Drop(bundles=[b], excluded={}), loaded, frozenset())
+
+    assert p.unchanged == ["A"] and p.targets == {} and p.held == {}
+
+
+def test_changes_on_dev_found_by_the_delivered_digest(tmp_path):
+    loaded = tmp_path / "jsonld"
+    # delivered as is, then a site added on dev: no edit_history, new digest
+    changed = write(loaded / "geochem_A.canonical.jsonld", paper_id="A", paper_doi="1")
+    untouched = write(
+        loaded / "geochem_B.canonical.jsonld", paper_id="B", paper_doi="2"
+    )
+    record_delivered(loaded, [changed, untouched])
+    write(changed, paper_id="A", paper_doi="1", deposits=[{"name": "new site"}])
+    drop_dir = tmp_path / "drop"
+    drop = Drop(
+        bundles=[
+            bundle(drop_dir, "A", "1", deposits=[]),
+            bundle(drop_dir, "B", "2", deposits=[]),
+        ],
+        excluded={},
+    )
+
+    p = plan(drop, loaded, frozenset())
+
+    assert list(p.held) == ["A"] and "changed on dev" in p.held["A"]
+    assert p.replaced == ["B"]
+
+    record_delivered(loaded, [untouched])
+    assert set(read_delivered(loaded)) == {
+        "geochem_A.canonical.jsonld",
+        "geochem_B.canonical.jsonld",
+    }

@@ -3,10 +3,12 @@
 python -m minmodkg.etl.geochem_ingest <drop_dir> --env-file deploy/geochem-dev/.env
 
 Unlike the refresh, nothing else is touched: each paper in the drop replaces
-the paper with the same paper_id, or is added. Held back, and reported:
-- a paper edited on dev since it was loaded (its JSON-LD has an
-  edit_history), since loading it would lose the edits, unless named with
-  --replace-edited
+the paper with the same paper_id, or is added. A paper whose JSON-LD is
+byte-identical to the loaded one is left as it is. Held back, and reported:
+- a paper changed on dev since it was delivered (its file no longer matches
+  the digest recorded then; for papers delivered before digests were kept,
+  its JSON-LD has an edit_history), since loading it would lose the
+  changes, unless named with --replace-edited
 - a paper whose DOI another paper already has
 - a paper with no paper_id, which the loader can't load on its own
 With --strict, a drop with anything held back or excluded, or a paper
@@ -33,8 +35,11 @@ from minmodkg.etl.geochem_refresh import (
     Stack,
     back_up,
     check,
+    digest,
     finish,
     load_hmi,
+    read_delivered,
+    record_delivered,
     run_loader,
     unpack_supplements,
 )
@@ -61,6 +66,7 @@ class Plan:
     # drop paper id -> where its JSON-LD goes in the JSON-LD dir
     targets: dict[str, Path] = field(default_factory=dict)
     replaced: list[str] = field(default_factory=list)
+    unchanged: list[str] = field(default_factory=list)
     held: dict[str, str] = field(default_factory=dict)
 
 
@@ -75,6 +81,7 @@ def plan(drop: Drop, jsonld_dir: Path, replace_edited: frozenset[str]) -> Plan:
             if doi := clean(doc.get("paper_doi")):
                 doi_owner[doi] = paper_id
     taken = {path: paper_id for paper_id, (path, _) in loaded.items()}
+    delivered = read_delivered(jsonld_dir)
 
     out = Plan()
     for b in drop.bundles:
@@ -89,10 +96,17 @@ def plan(drop: Drop, jsonld_dir: Path, replace_edited: frozenset[str]) -> Plan:
             continue
         if paper_id in loaded:
             path, old = loaded[paper_id]
-            if has_edits(old) and paper_id not in replace_edited:
+            if path.read_bytes() == b.jsonld.read_bytes():
+                out.unchanged.append(b.paper_id)
+                continue
+            key = path.relative_to(jsonld_dir).as_posix()
+            changed = (
+                digest(path) != delivered[key] if key in delivered else has_edits(old)
+            )
+            if changed and paper_id not in replace_edited:
                 out.held[b.paper_id] = (
-                    "edited on dev since it was loaded; pass "
-                    f"--replace-edited {paper_id} to overwrite the edits"
+                    "changed on dev since it was delivered; pass "
+                    f"--replace-edited {paper_id} to overwrite the changes"
                 )
                 continue
             out.replaced.append(b.paper_id)
@@ -159,11 +173,11 @@ def main(
         cache = Path(tmp) if check_only else backup_dir / "catalog"
         drop = check(drop_dir, exclude, env_file, catalog, cache, local)
         p = plan(drop, stack.jsonld_dir, frozenset(replace_edited or []))
-        drop.bundles = [b for b in drop.bundles if b.paper_id not in p.held]
+        drop.bundles = [b for b in drop.bundles if b.paper_id in p.targets]
         n_new = len(p.targets) - len(p.replaced)
         typer.echo(
             f"Against the loaded papers: {n_new} new, {len(p.replaced)} replace "
-            f"older copies, {len(p.held)} held back"
+            f"older copies, {len(p.unchanged)} unchanged, {len(p.held)} held back"
         )
         for paper_id, why in p.held.items():
             typer.secho(f"  held back {paper_id}: {why}", fg="yellow")
@@ -176,7 +190,8 @@ def main(
             typer.echo(f"  {reason}")
         raise typer.Exit(NEEDS_REVIEW)
     if not drop.bundles:
-        raise typer.BadParameter(f"no papers to load in {drop_dir}")
+        typer.echo("Nothing to load")
+        return
     if not yes:
         typer.confirm(
             f"Load {len(drop.bundles)} papers into the GeoChem dev stack?", abort=True
@@ -204,6 +219,9 @@ def main(
             target = p.targets[b.paper_id]
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(b.jsonld, target)
+        record_delivered(
+            stack.jsonld_dir, [p.targets[b.paper_id] for b in drop.bundles]
+        )
         typer.echo("Loading MinMod")
         with_doi = sorted({p.loader_ids[b.paper_id] for b in drop.bundles if b.doi})
         if with_doi:
@@ -221,7 +239,7 @@ def main(
         drop_dir,
         backup_dir,
         failed,
-        {"held": p.held, "replaced": p.replaced},
+        {"held": p.held, "replaced": p.replaced, "unchanged": p.unchanged},
     )
 
 

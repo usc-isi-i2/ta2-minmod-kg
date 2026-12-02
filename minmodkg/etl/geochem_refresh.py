@@ -16,6 +16,7 @@ out, as are any passed with --exclude.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import shutil
 import subprocess
@@ -37,6 +38,7 @@ COMPOSE_FILE = Path(__file__).parents[2] / "deploy/geochem-dev/compose.yml"
 SERVICES = ["geochem-api", "minmod-sync", "geochem-sync", "hmi"]
 HMI_LOAD_URL = "http://127.0.0.1:8399"
 FUSEKI = "http://localhost:3030"
+DELIVERED = ".delivered.json"
 
 app = typer.Typer(pretty_exceptions_short=True, pretty_exceptions_enable=False)
 
@@ -186,6 +188,24 @@ def back_up(stack: Stack, backup_dir: Path) -> None:
             tar.add(papers, arcname="papers")
 
 
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def read_delivered(jsonld_dir: Path) -> dict[str, str]:
+    """Each JSON-LD file's digest as delivered, by its path in the dir; a file
+    that no longer matches was changed on dev since."""
+    path = jsonld_dir / DELIVERED
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def record_delivered(jsonld_dir: Path, files: list[Path]) -> None:
+    delivered = read_delivered(jsonld_dir)
+    for file in files:
+        delivered[file.relative_to(jsonld_dir).as_posix()] = digest(file)
+    (jsonld_dir / DELIVERED).write_text(json.dumps(delivered, indent=1, sort_keys=True))
+
+
 def stage_jsonld(stack: Stack, drop: Drop, backup_dir: Path) -> None:
     """Swap the JSON-LD dir for the drop's papers; the old one goes to the backup."""
     incoming = stack.jsonld_dir.with_name(stack.jsonld_dir.name + ".incoming")
@@ -194,6 +214,7 @@ def stage_jsonld(stack: Stack, drop: Drop, backup_dir: Path) -> None:
     incoming.mkdir()
     for b in drop.bundles:
         shutil.copy2(b.jsonld, incoming / b.jsonld.name)
+    record_delivered(incoming, [incoming / b.jsonld.name for b in drop.bundles])
     if stack.jsonld_dir.exists():
         shutil.move(stack.jsonld_dir, backup_dir / "geochem-jsonld")
     incoming.rename(stack.jsonld_dir)
