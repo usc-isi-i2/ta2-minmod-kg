@@ -1,0 +1,19 @@
+# Runs the GeoChem drop watcher on the docker host, where it drives this
+# stack with docker compose. Fill in the paths, then as root:
+#   cp geochem-watch.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now geochem-watch
+#   journalctl -u geochem-watch -f
+[Unit]
+Description=GeoChem drop watcher
+After=docker.service
+Requires=docker.service
+
+[Service]
+User=<host user in the docker group>
+WorkingDirectory=/path/to/ta2-minmod-kg
+ExecStart=/path/to/ta2-minmod-kg/.venv/bin/python -m minmodkg.etl.geochem_watch /path/to/geochem-drops --env-file /path/to/ta2-minmod-kg/deploy/geochem-dev/.env
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
