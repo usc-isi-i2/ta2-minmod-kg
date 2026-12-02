@@ -21,10 +21,10 @@ import zipfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 if TYPE_CHECKING:
-    from minmodkg.etl.geochem_catalog import DocCatalog
+    from minmodkg.etl.geochem_catalog import DocCatalog, LocalCatalog
 
 CANONICAL_SUFFIX = ".canonical.jsonld"
 SUPPLEMENT_SUFFIXES = (".xlsx", ".xls", ".csv", ".tsv", ".docx", ".doc")
@@ -205,7 +205,7 @@ def extract(archive: Path, member: str, target: Path) -> None:
 def scan(
     drop_dir: Path,
     exclude: frozenset[str] = frozenset(),
-    catalog: Optional[DocCatalog] = None,
+    catalog: Optional[Union[DocCatalog, LocalCatalog]] = None,
 ) -> Drop:
     files = [p for p in drop_dir.rglob("*") if p.is_file()]
     by_name: dict[str, list[Path]] = defaultdict(list)
