@@ -16,6 +16,7 @@ out, as are any passed with --exclude.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import shutil
 import subprocess
@@ -37,6 +38,7 @@ COMPOSE_FILE = Path(__file__).parents[2] / "deploy/geochem-dev/compose.yml"
 SERVICES = ["geochem-api", "minmod-sync", "geochem-sync", "hmi"]
 HMI_LOAD_URL = "http://127.0.0.1:8399"
 FUSEKI = "http://localhost:3030"
+DELIVERED = ".delivered.json"
 
 app = typer.Typer(pretty_exceptions_short=True, pretty_exceptions_enable=False)
 
@@ -186,6 +188,24 @@ def back_up(stack: Stack, backup_dir: Path) -> None:
             tar.add(papers, arcname="papers")
 
 
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def read_delivered(jsonld_dir: Path) -> dict[str, str]:
+    """Each JSON-LD file's digest as delivered, by its path in the dir; a file
+    that no longer matches was changed on dev since."""
+    path = jsonld_dir / DELIVERED
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def record_delivered(jsonld_dir: Path, files: list[Path]) -> None:
+    delivered = read_delivered(jsonld_dir)
+    for file in files:
+        delivered[file.relative_to(jsonld_dir).as_posix()] = digest(file)
+    (jsonld_dir / DELIVERED).write_text(json.dumps(delivered, indent=1, sort_keys=True))
+
+
 def stage_jsonld(stack: Stack, drop: Drop, backup_dir: Path) -> None:
     """Swap the JSON-LD dir for the drop's papers; the old one goes to the backup."""
     incoming = stack.jsonld_dir.with_name(stack.jsonld_dir.name + ".incoming")
@@ -194,9 +214,26 @@ def stage_jsonld(stack: Stack, drop: Drop, backup_dir: Path) -> None:
     incoming.mkdir()
     for b in drop.bundles:
         shutil.copy2(b.jsonld, incoming / b.jsonld.name)
+    record_delivered(incoming, [incoming / b.jsonld.name for b in drop.bundles])
     if stack.jsonld_dir.exists():
         shutil.move(stack.jsonld_dir, backup_dir / "geochem-jsonld")
     incoming.rename(stack.jsonld_dir)
+
+
+def run_loader(stack: Stack, *args: str) -> None:
+    stack.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "geochem-api",
+        "python",
+        "-m",
+        "minmodkg.etl.geochem_loader",
+        str(stack.jsonld_dir),
+        "--entity-dir",
+        str(stack.entity_dir),
+        *args,
+    )
 
 
 def wait_for(url: str, timeout: float = 180) -> None:
@@ -244,12 +281,17 @@ def upload(client: httpx.Client, b: PaperBundle) -> Optional[str]:
     return None if r.status_code == 200 else f"{r.status_code} {r.text[:300]}"
 
 
-def load_hmi(stack: Stack, drop: Drop) -> dict[str, str]:
+def load_hmi(stack: Stack, drop: Drop, wipe: bool = True) -> dict[str, str]:
+    """Upload the drop's papers, after deleting every HMI paper, or with
+    wipe=False only the ones the drop replaces."""
     stack.compose("--profile", "refresh", "up", "-d", "--build", "hmi-load")
     try:
         wait_for(f"{HMI_LOAD_URL}/api/papers")
         client = httpx.Client(base_url=HMI_LOAD_URL, timeout=1800)
         old = client.get("/api/papers").raise_for_status().json()
+        if not wipe:
+            incoming = {b.paper_id for b in drop.bundles}
+            old = [p for p in old if p["paper_id"] in incoming]
         for p in old:
             client.delete(f"/api/papers/{p['paper_id']}").raise_for_status()
         typer.echo(f"Deleted {len(old)} HMI papers")
@@ -375,18 +417,7 @@ def main(
     stage_jsonld(stack, drop, backup_dir)
 
     typer.echo("Loading MinMod")
-    stack.compose(
-        "run",
-        "--rm",
-        "--no-deps",
-        "geochem-api",
-        "python",
-        "-m",
-        "minmodkg.etl.geochem_loader",
-        str(stack.jsonld_dir),
-        "--entity-dir",
-        str(stack.entity_dir),
-    )
+    run_loader(stack)
     stack.fuseki_compact()
 
     typer.echo("Loading the HMI")
@@ -394,6 +425,18 @@ def main(
     failed = load_hmi(stack, drop)
 
     stack.compose("up", "-d", *SERVICES)
+    finish(stack, drop, drop_dir, backup_dir, failed)
+
+
+def finish(
+    stack: Stack,
+    drop: Drop,
+    drop_dir: Path,
+    backup_dir: Path,
+    failed: dict[str, str],
+    extra: Optional[dict] = None,
+) -> None:
+    """Count what is loaded, save report.json with the backup and print it."""
     result = counts(stack)
     report = {
         "drop": str(drop_dir),
@@ -402,6 +445,7 @@ def main(
         "without_doi": drop.without_doi,
         "hmi_upload_failed": failed,
         "counts": result,
+        **(extra or {}),
         "papers": [
             {k: str(v) if isinstance(v, Path) else v for k, v in asdict(b).items()}
             | {"supplements": [str(s) for s in b.supplements], "archived": []}
