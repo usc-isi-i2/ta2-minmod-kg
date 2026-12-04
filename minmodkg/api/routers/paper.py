@@ -44,9 +44,12 @@ IncludeBdlQuery = Annotated[
 ]
 
 
-def paper_dict(paper: Paper) -> dict:
+def paper_dict(paper: Paper, modified_at: int) -> dict:
+    """The paper as the API returns it; `modified_at` is when it last changed,
+    see PaperService.last_modified."""
     d = paper.to_dict()
     d.pop("file", None)
+    d["modified_at"] = modified_at
     return d
 
 
@@ -108,9 +111,10 @@ def list_papers(
         offset=offset,
         return_count=return_count,
     )
+    modified = paper_service.last_modified([paper for paper, _ in results])
     items = [
         {
-            **paper_dict(paper),
+            **paper_dict(paper, modified[paper.paper_id]),
             "sites": [
                 {
                     "id": site.site_id,
@@ -163,7 +167,9 @@ def register_paper(
             else "This paper already exists in MinMod; nothing was changed. "
             "Use the ids below."
         ),
-        "paper": paper_dict(reg.paper),
+        "paper": paper_dict(
+            reg.paper, paper_service.last_modified([reg.paper])[reg.paper.paper_id]
+        ),
         "sites": reg.sites,
         "samples": reg.samples,
     }
@@ -178,8 +184,9 @@ def get_paper(
 ):
     element = norm_element_filter(element, include_bdl)
     paper = get_paper_or_404(paper_service, paper_id)
+    modified = paper_service.last_modified([paper])
     return {
-        **paper_dict(paper),
+        **paper_dict(paper, modified[paper_id]),
         "sites": [
             {
                 **OutputPublicMineralSite.from_kgrel(site).to_dict(),

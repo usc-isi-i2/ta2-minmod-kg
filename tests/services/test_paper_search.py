@@ -16,6 +16,7 @@ from minmodkg.etl.geochem_jsonld import USER_URI
 from fastapi import HTTPException
 from minmodkg.models.kgrel.base import Base
 from minmodkg.models.kgrel.entities.country import Country
+from minmodkg.models.kgrel.event import EventLog
 from minmodkg.models.kgrel.custom_types.location import LocationView
 from minmodkg.models.kgrel.mineral_site import MineralSite
 from minmodkg.models.kgrel.paper import Paper
@@ -27,7 +28,9 @@ from minmodkg.models.kgrel.sample_element import (
 from minmodkg.models.kgrel.views.mineral_inventory_view import MineralInventoryView
 from minmodkg.services.kgrel_entity import EntityService
 from minmodkg.services.paper import PaperService
-from sqlalchemy import create_engine
+from minmodkg.services.sample import SampleService
+from minmodkg.transformations import make_sample_id
+from sqlalchemy import create_engine, update
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -85,6 +88,7 @@ def engine():
             Sample.__table__,
             SampleElement.__table__,
             Paper.__table__,
+            EventLog.__table__,
         ],
     )
     with Session(eng) as session:
@@ -233,6 +237,52 @@ class TestSamples:
     def test_unknown_element(self, client: TestClient):
         resp = client.get("/papers/2004_Ono_etal/samples", params={"element": "Xx"})
         assert resp.status_code == 404
+
+
+class TestModifiedAt:
+    def modified(self, client: TestClient) -> dict[str, int]:
+        resp = client.get("/papers")
+        assert resp.status_code == 200, resp.text
+        return {p["paper_id"]: p["modified_at"] for p in resp.json()}
+
+    def test_load_time_without_edits(self, client: TestClient):
+        assert self.modified(client) == {"2004_Ono_etal": 0, "2011_Ye_etal": 0}
+
+    def test_sample_edit(self, client: TestClient, engine):
+        sample_id = make_sample_id("site__ono_a", "ono_a-0")
+        edited = SampleService(engine).patch(
+            sample_id, {"description": "edited"}, USER_URI
+        )
+        assert self.modified(client) == {
+            "2004_Ono_etal": edited.modified_at,
+            "2011_Ye_etal": 0,
+        }
+
+    def test_noop_sample_patch(self, client: TestClient, engine):
+        sample_id = make_sample_id("site__ono_a", "ono_a-0")
+        SampleService(engine).patch(sample_id, {"description": None}, USER_URI)
+        assert self.modified(client)["2004_Ono_etal"] == 0
+
+    def test_site_edit(self, client: TestClient, engine):
+        with Session(engine) as session:
+            session.execute(
+                update(MineralSite)
+                .where(MineralSite.site_id == "site__ye_a")
+                .values(modified_at=700)
+            )
+            session.commit()
+        assert self.modified(client) == {"2004_Ono_etal": 0, "2011_Ye_etal": 700}
+
+    def test_reload_after_edit(self, client: TestClient, engine):
+        with Session(engine) as session:
+            session.execute(update(Sample).values(modified_at=500))
+            session.execute(
+                update(Paper)
+                .where(Paper.paper_id == "2004_Ono_etal")
+                .values(modified_at=900)
+            )
+            session.commit()
+        assert self.modified(client) == {"2004_Ono_etal": 900, "2011_Ye_etal": 500}
 
 
 class TestCountry:
