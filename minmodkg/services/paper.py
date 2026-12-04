@@ -149,6 +149,32 @@ class PaperService:
         with Session(self.engine, expire_on_commit=False) as session:
             return session.get(Paper, paper_id)
 
+    def last_modified(self, papers: list[Paper]) -> dict[str, int]:
+        """When each paper last changed: its load, or a later edit of one of
+        its sites or samples."""
+        out = {p.paper_id: p.modified_at for p in papers}
+        if not out:
+            return out
+        site_edits = (
+            select(Paper.paper_id, func.max(MineralSite.modified_at))
+            .join(MineralSite, self.paper_site_join())
+            .where(Paper.paper_id.in_(out))
+            .group_by(Paper.paper_id)
+        )
+        sample_edits = (
+            select(Paper.paper_id, func.max(Sample.modified_at))
+            .join(MineralSite, self.paper_site_join())
+            .join(Sample, Sample.mineral_site_id == MineralSite.site_id)
+            .where(Paper.paper_id.in_(out))
+            .group_by(Paper.paper_id)
+        )
+        with Session(self.engine) as session:
+            for query in (site_edits, sample_edits):
+                for paper_id, modified_at in session.execute(query):
+                    if modified_at is not None and modified_at > out[paper_id]:
+                        out[paper_id] = modified_at
+        return out
+
     def get_sites(
         self,
         paper: Paper,
