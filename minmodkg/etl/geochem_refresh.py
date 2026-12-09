@@ -96,7 +96,7 @@ class Stack:
 
     def fuseki_dump(self, target: Path) -> None:
         cmd = ["docker", "exec", self.fuseki, "curl", "-sf"]
-        cmd += ["-H", "Accept: application/n-quads", f"{FUSEKI}/minmod"]
+        cmd += ["-H", "Accept: application/n-quads", f"{FUSEKI}/minmod/data"]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
             assert proc.stdout is not None
             with gzip.open(target, "wb") as f:
