@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -18,19 +20,25 @@ from minmodkg.etl.geochem_jsonld import (
     sample_key,
     write_paper_file,
 )
+from minmodkg.misc.utils import format_datetime
+from minmodkg.models.kg.base import NS_GCO
+from minmodkg.models.kg.sample import EditEvent
 from minmodkg.models.kgrel.base import engine
 from minmodkg.models.kgrel.dedup_mineral_site import DedupMineralSite
 from minmodkg.models.kgrel.event import EventLog
 from minmodkg.models.kgrel.mineral_site import MineralSite, MineralSiteAndInventory
 from minmodkg.models.kgrel.paper import Paper
 from minmodkg.models.kgrel.sample import Sample
-from minmodkg.models.kgrel.sample_element import SampleElement
+from minmodkg.models.kgrel.sample_element import (
+    SampleElement,
+    replace_sample_elements,
+)
 from minmodkg.models.kgrel.views.mineral_inventory_view import MineralInventoryView
 from minmodkg.services.mineral_site import MineralSiteService
 from minmodkg.services.sync.geochem_listener import GeoChemJournal
 from minmodkg.transformations import make_sample_id
 from minmodkg.typing import InternalID
-from sqlalchemy import Engine, distinct, exists, func, select
+from sqlalchemy import Engine, distinct, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 
@@ -40,6 +48,14 @@ PAPER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
 
 class PaperConflictError(Exception):
     pass
+
+
+class NotInPaperError(Exception):
+    """A deposit or sample the request names isn't one of the paper's."""
+
+
+class InvalidMoveError(Exception):
+    """A move the current state of the samples or deposits doesn't allow."""
 
 
 @dataclass
@@ -60,6 +76,13 @@ class PaperService:
     def paper_site_join(self):
         return (MineralSite.source_id == Paper.source_id) & (
             MineralSite.created_by == USER_URI
+        )
+
+    def paper_sites(self, paper: Paper):
+        """Conditions selecting the paper's own sites, removed ones included."""
+        return (
+            MineralSite.source_id == paper.source_id,
+            MineralSite.created_by == USER_URI,
         )
 
     def element_filter(self, element: str, include_bdl: bool, *where):
@@ -87,7 +110,11 @@ class PaperService:
         """Papers with a site matching every filter, each with those sites, and
         the number of such papers when `return_count` is set. Deposit type,
         country and state are the dedup site's, as in the editor's search."""
-        query = select(Paper, MineralSite).join(MineralSite, self.paper_site_join())
+        query = (
+            select(Paper, MineralSite)
+            .join(MineralSite, self.paper_site_join())
+            .where(MineralSite.is_deleted.is_(False))
+        )
         if commodity is not None:
             # per site, so it uses the (site_id, commodity) index
             query = query.where(
@@ -180,14 +207,15 @@ class PaperService:
         paper: Paper,
         element: Optional[str] = None,
         include_bdl: bool = False,
+        include_deleted: bool = False,
     ) -> list[tuple[MineralSiteAndInventory, int]]:
         """The paper's sites, each with its number of samples; with `element`,
-        only sites with a sample measuring it."""
+        only sites with a sample measuring it. Removed sites and samples are
+        left out unless `include_deleted`."""
         service = MineralSiteService(self.engine)
-        query = service._select_mineral_site().where(
-            MineralSite.source_id == paper.source_id,
-            MineralSite.created_by == USER_URI,
-        )
+        query = service._select_mineral_site().where(*self.paper_sites(paper))
+        if not include_deleted:
+            query = query.where(MineralSite.is_deleted.is_(False))
         if element is not None:
             query = query.where(
                 self.element_filter(
@@ -198,13 +226,12 @@ class PaperService:
             sites = service._read_mineral_sites(
                 session, query.order_by(MineralSite.site_id)
             )
-            counts = dict(
-                session.execute(
-                    select(Sample.mineral_site_id, func.count())
-                    .where(Sample.mineral_site_id.in_([s.ms.site_id for s in sites]))
-                    .group_by(Sample.mineral_site_id)
-                ).all()
+            count = select(Sample.mineral_site_id, func.count()).where(
+                Sample.mineral_site_id.in_([s.ms.site_id for s in sites])
             )
+            if not include_deleted:
+                count = count.where(Sample.is_deleted.is_(False))
+            counts = dict(session.execute(count.group_by(Sample.mineral_site_id)).all())
         return [(s, counts.get(s.ms.site_id, 0)) for s in sites]
 
     def find_samples(
@@ -215,16 +242,19 @@ class PaperService:
         include_bdl: bool = False,
         limit: int = 100,
         offset: int = 0,
+        include_deleted: bool = False,
     ) -> tuple[list[Sample], int]:
-        """A page of the paper's samples, and the total count."""
+        """A page of the paper's samples, and the total count. Removed samples,
+        and samples of removed sites, are left out unless `include_deleted`."""
         query = (
             select(Sample)
             .join(MineralSite, MineralSite.site_id == Sample.mineral_site_id)
-            .where(
-                MineralSite.source_id == paper.source_id,
-                MineralSite.created_by == USER_URI,
-            )
+            .where(*self.paper_sites(paper))
         )
+        if not include_deleted:
+            query = query.where(
+                Sample.is_deleted.is_(False), MineralSite.is_deleted.is_(False)
+            )
         if site_id is not None:
             query = query.where(Sample.mineral_site_id == site_id)
         if element is not None:
@@ -244,6 +274,151 @@ class PaperService:
                 page = page.limit(limit)
             samples = list(session.execute(page).scalars())
         return samples, total
+
+    def add_deposit(self, paper: Paper, site: MineralSiteAndInventory) -> None:
+        """Add a geochem-hmi site to the paper. Refused when any site, removed
+        or not, already has the paper's source_id and the same record_id, or
+        the same site id (record ids that differ only in punctuation share one)."""
+        with Session(self.engine) as session:
+            taken = session.execute(
+                select(MineralSite.site_id).where(
+                    or_(
+                        (MineralSite.source_id == paper.source_id)
+                        & (MineralSite.record_id == site.ms.record_id),
+                        MineralSite.site_id == site.ms.site_id,
+                    )
+                )
+            ).first()
+        if taken is not None:
+            raise PaperConflictError(
+                f"paper {paper.paper_id!r} already has a deposit with record_id "
+                f"{site.ms.record_id!r}"
+            )
+        MineralSiteService(self.engine).create(site)
+
+    def move_samples(
+        self,
+        paper: Paper,
+        sample_ids: list[InternalID],
+        target_site_id: InternalID,
+        user_uri: str,
+    ) -> list[tuple[InternalID, InternalID]]:
+        """Move samples to another site of the paper, all or none, in one
+        transaction. A sample's id is derived from its site, so each moved
+        sample is a copy under the target (a removed one there with the same
+        sample_id is reused) and the original is marked removed. Returns
+        (old id, new id) pairs in request order."""
+        if not sample_ids:
+            raise InvalidMoveError("sample_ids is empty")
+        if len(set(sample_ids)) != len(sample_ids):
+            raise InvalidMoveError("a sample is listed more than once")
+
+        now = format_datetime(datetime.now(timezone.utc))
+        now_ns = time.time_ns()
+        with Session(self.engine, expire_on_commit=False) as session:
+            target = session.execute(
+                select(MineralSite).where(
+                    MineralSite.site_id == target_site_id, *self.paper_sites(paper)
+                )
+            ).scalar_one_or_none()
+            if target is None:
+                raise NotInPaperError(
+                    f"{target_site_id!r} is not a deposit of paper {paper.paper_id!r}"
+                )
+            if target.is_deleted:
+                raise InvalidMoveError(f"deposit {target_site_id!r} is removed")
+
+            found = {
+                s.public_id: s
+                for s in session.execute(
+                    select(Sample)
+                    .join(MineralSite, MineralSite.site_id == Sample.mineral_site_id)
+                    .where(Sample.public_id.in_(sample_ids), *self.paper_sites(paper))
+                ).scalars()
+            }
+            missing = [i for i in sample_ids if i not in found]
+            if missing:
+                raise NotInPaperError(
+                    f"not samples of paper {paper.paper_id!r}: {', '.join(missing)}"
+                )
+            for i in sample_ids:
+                if found[i].is_deleted:
+                    raise InvalidMoveError(f"sample {i!r} is removed")
+                if found[i].mineral_site_id == target_site_id:
+                    raise InvalidMoveError(f"sample {i!r} is already on the target")
+
+            new_ids = {
+                i: make_sample_id(target_site_id, found[i].sample_id)
+                for i in sample_ids
+            }
+            if len(set(new_ids.values())) != len(new_ids):
+                raise PaperConflictError(
+                    "two of the samples have the same sample_id, so they would "
+                    "become one sample on the target"
+                )
+            existing = {
+                s.public_id: s
+                for s in session.execute(
+                    select(Sample).where(Sample.public_id.in_(list(new_ids.values())))
+                ).scalars()
+            }
+            for i, new_id in new_ids.items():
+                if new_id in existing and not existing[new_id].is_deleted:
+                    raise PaperConflictError(
+                        f"deposit {target_site_id!r} already has a sample with "
+                        f"sample_id {found[i].sample_id!r}"
+                    )
+
+            moved, written, events = [], [], []
+            for i in sample_ids:
+                old = found[i]
+                copy_data = {
+                    **old.to_dict(),
+                    "public_id": new_ids[i],
+                    "mineral_site_id": target_site_id,
+                    "is_deleted": False,
+                    "modified_at": now_ns,
+                }
+                for key in ("id", "deleted_by", "deleted_at"):
+                    copy_data.pop(key, None)
+                copy = Sample.from_dict(copy_data)
+                copy.edit_history = list(old.edit_history) + [
+                    EditEvent(
+                        updated_by=user_uri,
+                        updated_at=now,
+                        changed_properties=[NS_GCO.uristr("has_sample")],
+                    )
+                ]
+                reused = existing.get(new_ids[i])
+                if reused is not None:
+                    copy.id = reused.id
+                    session.execute(copy.get_update_query())
+                    events.append(EventLog.from_sample_update(copy))
+                else:
+                    session.add(copy)
+                    session.flush()
+                    events.append(EventLog.from_sample_add(copy))
+
+                old.is_deleted = True
+                old.deleted_by = user_uri
+                old.deleted_at = now
+                old.modified_at = now_ns
+                old.edit_history = list(old.edit_history) + [
+                    EditEvent(
+                        updated_by=user_uri,
+                        updated_at=now,
+                        changed_properties=[NS_GCO.uristr("is_deleted")],
+                    )
+                ]
+                events.append(EventLog.from_sample_update(old))
+                written += [copy, old]
+                moved.append((i, new_ids[i]))
+
+            session.flush()
+            replace_sample_elements(session, written)
+            session.add_all(events)
+            session.commit()
+        return moved
 
     def get_jsonld(self, paper: Paper, jsonld_dir: Path) -> str:
         """The paper's JSON-LD as MinMod has it now: its file plus the edits

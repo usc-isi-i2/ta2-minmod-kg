@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Annotated, Optional
 
 from fastapi import (
@@ -21,12 +22,24 @@ from minmodkg.api.dependencies import (
     norm_element,
     norm_state_or_province,
 )
-from minmodkg.api.models.public_mineral_site import OutputPublicMineralSite
+from minmodkg.api.models.public_mineral_site import (
+    InputPublicMineralSite,
+    OutputPublicMineralSite,
+)
 from minmodkg.api.models.public_sample import OutputPublicSample
-from minmodkg.models.kgrel.paper import Paper
+from minmodkg.api.routers.mineral_site import _validate_site
+from minmodkg.models.kg.reference import Document, Reference
+from minmodkg.models.kgrel.paper import GEOCHEM_USER_URI, Paper
 from minmodkg.config import GEOCHEM_ENTITY_DIR, GEOCHEM_JSONLD_DIR
-from minmodkg.services.paper import PaperConflictError, PaperService
+from minmodkg.services.paper import (
+    InvalidMoveError,
+    NotInPaperError,
+    PaperConflictError,
+    PaperService,
+)
 from minmodkg.typing import InternalID
+from pydantic import BaseModel, TypeAdapter, ValidationError
+from slugify import slugify
 
 router = APIRouter(tags=["papers"])
 
@@ -42,6 +55,17 @@ IncludeBdlQuery = Annotated[
         description="Also match readings below the detection limit. Needs `element`."
     ),
 ]
+IncludeDeletedQuery = Annotated[
+    bool,
+    Query(description="Also return removed deposits, samples, analyses and elements."),
+]
+# a deposit's record_id becomes part of its JSON-LD @id
+RECORD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
+
+
+class MoveSamples(BaseModel):
+    sample_ids: list[InternalID]
+    target_site_id: InternalID
 
 
 def paper_dict(paper: Paper, modified_at: int) -> dict:
@@ -62,6 +86,19 @@ def norm_element_filter(element: Optional[str], include_bdl: bool) -> Optional[s
             )
         return None
     return norm_element(element)
+
+
+def without_removed(sample: dict) -> dict:
+    """The sample without its removed analyses and elements."""
+    analyses = []
+    for analysis in sample.get("analyses") or []:
+        if analysis.get("is_deleted"):
+            continue
+        elements = [
+            e for e in analysis.get("elements") or [] if not e.get("is_deleted")
+        ]
+        analyses.append({**analysis, "elements": elements})
+    return {**sample, "analyses": analyses}
 
 
 def get_paper_or_404(paper_service: PaperService, paper_id: str) -> Paper:
@@ -181,6 +218,7 @@ def get_paper(
     paper_service: PaperServiceDep,
     element: ElementQuery = None,
     include_bdl: IncludeBdlQuery = False,
+    include_deleted: IncludeDeletedQuery = False,
 ):
     element = norm_element_filter(element, include_bdl)
     paper = get_paper_or_404(paper_service, paper_id)
@@ -192,7 +230,9 @@ def get_paper(
                 **OutputPublicMineralSite.from_kgrel(site).to_dict(),
                 "sample_count": count,
             }
-            for site, count in paper_service.get_sites(paper, element, include_bdl)
+            for site, count in paper_service.get_sites(
+                paper, element, include_bdl, include_deleted
+            )
         ],
     }
 
@@ -206,6 +246,7 @@ def get_paper_samples(
     include_bdl: IncludeBdlQuery = False,
     limit: Annotated[int, Query(ge=0)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
+    include_deleted: IncludeDeletedQuery = False,
 ):
     element = norm_element_filter(element, include_bdl)
     paper = get_paper_or_404(paper_service, paper_id)
@@ -216,11 +257,79 @@ def get_paper_samples(
         include_bdl=include_bdl,
         limit=limit,
         offset=offset,
+        include_deleted=include_deleted,
     )
-    return {
-        "total": total,
-        "items": [OutputPublicSample.from_kgrel(s).to_dict() for s in samples],
+    items = [OutputPublicSample.from_kgrel(s).to_dict() for s in samples]
+    if not include_deleted:
+        items = [without_removed(item) for item in items]
+    return {"total": total, "items": items}
+
+
+@router.post("/papers/{paper_id}/deposits", status_code=status.HTTP_201_CREATED)
+def add_deposit(
+    paper_id: str,
+    body: Annotated[dict, Body()],
+    paper_service: PaperServiceDep,
+    user: CurrentUserDep,
+):
+    """Add a deposit to the paper. The body is a mineral site as for
+    PUT /mineral-sites/{id}; source_id and the owner come from the paper.
+    record_id defaults to the slug of `name`."""
+    paper = get_paper_or_404(paper_service, paper_id)
+    record_id = body.get("record_id")
+    if not record_id and isinstance(body.get("name"), str):
+        record_id = slugify(body["name"])
+    if not isinstance(record_id, str) or not RECORD_ID.match(record_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="record_id (or name) is required: letters, digits, '.', '_' or '-'",
+        )
+    data = {
+        **body,
+        "source_id": paper.source_id,
+        "record_id": record_id,
+        "created_by": GEOCHEM_USER_URI,
     }
+    if not data.get("reference"):
+        document = Document(doi=paper.doi, uri=paper.source_id, title=paper.title)
+        data["reference"] = [Reference(document=document).to_dict()]
+    try:
+        site = TypeAdapter(InputPublicMineralSite).validate_python(data)
+    except ValidationError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)
+        )
+    _validate_site(site, one_document=True)
+    new_site = site.to_kgrel(GEOCHEM_USER_URI, editor_uri=user.get_uri())
+    try:
+        paper_service.add_deposit(paper, new_site)
+    except PaperConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    return OutputPublicMineralSite.from_kgrel(new_site).to_dict()
+
+
+@router.post("/papers/{paper_id}/samples/move")
+def move_samples(
+    paper_id: str,
+    body: MoveSamples,
+    paper_service: PaperServiceDep,
+    user: CurrentUserDep,
+):
+    """Move samples to another deposit of the paper, all or none. Each moved
+    sample gets a new id (it is derived from the deposit); the old record
+    stays, marked removed."""
+    paper = get_paper_or_404(paper_service, paper_id)
+    try:
+        moved = paper_service.move_samples(
+            paper, body.sample_ids, body.target_site_id, user.get_uri()
+        )
+    except NotInPaperError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except PaperConflictError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except InvalidMoveError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    return {"moved": [{"from": old, "to": new} for old, new in moved]}
 
 
 @router.get("/papers/{paper_id}/jsonld")
