@@ -4,7 +4,10 @@ A drop is a directory tree holding `geochem_<paper_id>.canonical.jsonld`
 files plus, anywhere below it, the papers' PDFs, the normalized
 `extraction_<paper_id>.xlsx` workbooks and the supplementary files the
 JSON-LD cites as `supp:<filename>`. A cited file may sit inside a .zip/.7z,
-cited as `<archive stem>_<member path with / as _>`. Given the doc server's DOI
+cited as `<archive stem>_<member path with / as _>`. Extractions also cite a
+publisher's file as `<paper_id>_<name>` or `<paper_id>_supp_<name>`, where
+`<name>` is the file or archive member as published; names match regardless
+of case. Given the doc server's DOI
 catalog, a paper's PDF and supplements are looked up there first and in the
 drop after. Nothing here touches a database, so a drop can be checked before
 anything is wiped.
@@ -43,6 +46,8 @@ class PaperBundle:
     supplements: list[Path] = field(default_factory=list)
     # (archive, member, cited name) for cited files still inside an archive
     archived: list[tuple[Path, str, str]] = field(default_factory=list)
+    # (file, cited name) for cited files found under another name
+    renamed: list[tuple[Path, str]] = field(default_factory=list)
     missing_supplements: list[str] = field(default_factory=list)
     # names of the files that came from the doc server's catalog
     from_catalog: list[str] = field(default_factory=list)
@@ -176,16 +181,28 @@ def archive_members(archive: Path) -> list[str]:
 
 
 def archived_names(archives: list[Path]) -> dict[str, tuple[Path, str]]:
-    """Cited name -> (archive, member) for every member of every archive."""
+    """Lowercased name -> (archive, member) for every member of every archive,
+    under the cited name `<archive stem>_<member path>`, the member path and
+    the member's own name."""
     out = {}
     for archive in archives:
         for member in archive_members(archive):
             if member.startswith("__MACOSX/") or Path(member).name.startswith("._"):
                 continue
-            out.setdefault(
-                f"{archive.stem}_{member.replace('/', '_')}", (archive, member)
-            )
+            flat = member.replace("/", "_")
+            for name in (f"{archive.stem}_{flat}", flat, Path(member).name):
+                out.setdefault(name.lower(), (archive, member))
     return out
+
+
+def name_variants(name: str, paper_id: str) -> list[str]:
+    """Lowercased names a cited file may be found under: the cited name and,
+    for `<paper_id>_supp_<name>` or `<paper_id>_<name>`, the published name."""
+    out = [name]
+    for prefix in (f"{paper_id}_supp_", f"{paper_id}_"):
+        if name.lower().startswith(prefix.lower()) and len(name) > len(prefix):
+            out.append(name[len(prefix) :])
+    return list(dict.fromkeys(n.lower() for n in out))
 
 
 def extract(archive: Path, member: str, target: Path) -> None:
@@ -211,6 +228,9 @@ def scan(
     by_name: dict[str, list[Path]] = defaultdict(list)
     for path in sorted(files):
         by_name[path.name].append(path)
+    by_lower: dict[str, list[Path]] = defaultdict(list)
+    for path in sorted(files):
+        by_lower[path.name.lower()].append(path)
 
     docs: dict[str, tuple[Path, dict]] = {}
     excluded: dict[str, str] = {}
@@ -263,21 +283,33 @@ def scan(
                 break
             bundle.pdf_status = f"{status}: {pdf}"
         bundle.workbook = pick(by_name.get(f"extraction_{paper_id}.xlsx", []), hints)
-        catalog_files = {p.name: p for p in entry.files} if entry else {}
+        catalog_files = {p.name.lower(): p for p in entry.files} if entry else {}
         catalog_archives = archived_names(
             [p for p in catalog_files.values() if p.suffix.lower() in (".zip", ".7z")]
         )
         for name in cited_supplements(doc):
-            if name in catalog_files:
-                bundle.supplements.append(catalog_files[name])
+            found: Optional[Path] = None
+            member: Optional[tuple[Path, str]] = None
+            from_catalog = False
+            for variant in name_variants(name, paper_id):
+                if variant in catalog_files:
+                    found, from_catalog = catalog_files[variant], True
+                elif variant in catalog_archives:
+                    member, from_catalog = catalog_archives[variant], True
+                elif variant in by_lower:
+                    found = pick(by_lower[variant], hints)
+                elif variant in in_archives:
+                    member = in_archives[variant]
+                if found or member:
+                    break
+            if from_catalog:
                 bundle.from_catalog.append(name)
-            elif name in catalog_archives:
-                bundle.archived.append((*catalog_archives[name], name))
-                bundle.from_catalog.append(name)
-            elif found := pick(by_name.get(name, []), hints):
+            if member:
+                bundle.archived.append((*member, name))
+            elif found and found.name == name:
                 bundle.supplements.append(found)
-            elif name in in_archives:
-                bundle.archived.append((*in_archives[name], name))
+            elif found:
+                bundle.renamed.append((found, name))
             else:
                 bundle.missing_supplements.append(name)
         bundles.append(bundle)

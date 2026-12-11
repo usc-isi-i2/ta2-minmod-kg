@@ -10,7 +10,7 @@ import pytest
 from minmodkg.etl import geochem_drop
 from minmodkg.etl.geochem_catalog import CatalogEntry, DocCatalog, LocalCatalog
 from minmodkg.etl.geochem_drop import cited_supplements, extract, scan
-from minmodkg.etl.geochem_refresh import print_drop
+from minmodkg.etl.geochem_refresh import print_drop, unpack_supplements
 
 
 def write_paper(root: Path, paper_id: str, doi: str | None, **extra) -> Path:
@@ -118,6 +118,60 @@ def test_pdf_under_another_name_found_by_doi(tmp_path):
     assert found["2023_Soster_etal"].pdf == tmp_path / "pdfs/2023_Soster_etal1.pdf"
     assert found["2023_Soster_etal"].pdf_status == "doi, other name"
     assert found["2016_George_etal"].pdf_status == "doi"
+
+
+def test_supplement_under_its_published_name(tmp_path):
+    # extractions cite a publisher's file as <paper_id>_<name>
+    cited = "2025D_Wang_etal_B38269_SuppFile2.xlsx"
+    write_paper(tmp_path, "2025D_Wang_etal", "10.1/wang", source=f"supp:{cited}")
+    published = touch(tmp_path / "supp/B38269_SuppFile2.xlsx", "sheet")
+
+    (b,) = scan(tmp_path).bundles
+
+    assert b.missing_supplements == [] and b.supplements == []
+    assert b.renamed == [(published, cited)]
+    unpack_supplements(geochem_drop.Drop([b], {}), tmp_path / "out")
+    assert b.supplements == [tmp_path / "out/2025D_Wang_etal" / cited]
+    assert b.supplements[0].read_text() == "sheet"
+
+
+def test_supplement_inside_a_publisher_archive(tmp_path):
+    def zipped(name: str, member: str) -> Path:
+        archive = tmp_path / "supp" / name
+        archive.parent.mkdir(exist_ok=True)
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr(member, "sheet")
+        return archive
+
+    # <paper_id>_supp_<member name>
+    kev = "2024_Kevrekidis_etal_supp_Table_S4_Geochemical_analyses_TVR_samples.xlsx"
+    write_paper(tmp_path, "2024_Kevrekidis_etal", "10.1/kev", source=f"supp:{kev}")
+    kev_zip = zipped(
+        "minerals-14-00885-s001.zip", "S/Table_S4_Geochemical_analyses_TVR_samples.xlsx"
+    )
+    # <paper_id>_<archive stem>_<member>, in another case than the archive
+    wei = "2025_Wei_etal_5201_Appendices_Wei Chen-Appendix Tables.xlsx"
+    write_paper(tmp_path, "2025_Wei_etal", "10.1/wei", source=f"supp:{wei}")
+    wei_zip = zipped("5201_appendices.zip", "Wei Chen-Appendix Tables.xlsx")
+
+    found = {b.paper_id: b for b in scan(tmp_path).bundles}
+
+    assert found["2024_Kevrekidis_etal"].archived == [
+        (kev_zip, "S/Table_S4_Geochemical_analyses_TVR_samples.xlsx", kev)
+    ]
+    assert found["2025_Wei_etal"].archived == [
+        (wei_zip, "Wei Chen-Appendix Tables.xlsx", wei)
+    ]
+
+
+def test_published_name_needs_this_papers_prefix(tmp_path):
+    cited = "2025_Lang_etal_B38406_SuppTabs.xlsx"
+    write_paper(tmp_path, "2025_Other_etal", "10.1/other", source=f"supp:{cited}")
+    touch(tmp_path / "supp/B38406_SuppTabs.xlsx")
+
+    (b,) = scan(tmp_path).bundles
+
+    assert b.renamed == [] and b.missing_supplements == [cited]
 
 
 def test_supplement_inside_an_archive(tmp_path):
