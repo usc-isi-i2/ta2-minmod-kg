@@ -154,12 +154,15 @@ def print_drop(drop: Drop) -> None:
             typer.echo(f"  no PDF for {b.paper_id} ({b.pdf_status})")
         elif b.pdf_status == "no-text":
             typer.echo(f"  PDF for {b.paper_id} has no text to check: {b.pdf}")
-    n_files = sum(len(b.supplements) + len(b.archived) for b in drop.bundles)
+    n_files = sum(
+        len(b.supplements) + len(b.archived) + len(b.renamed) for b in drop.bundles
+    )
     n_archived = sum(len(b.archived) for b in drop.bundles)
+    n_renamed = sum(len(b.renamed) for b in drop.bundles)
     n_catalog = sum(len(b.from_catalog) for b in drop.bundles) - n_catalog_pdfs
     typer.echo(
         f"  {n_files} cited supplements found, {n_catalog} from the doc server, "
-        f"{n_archived} in archives"
+        f"{n_archived} in archives, {n_renamed} under their published name"
     )
     missing = [b for b in drop.bundles if b.missing_supplements]
     for b in missing:
@@ -249,13 +252,20 @@ def wait_for(url: str, timeout: float = 180) -> None:
 
 
 def unpack_supplements(drop: Drop, target: Path) -> None:
-    """Pull cited files out of their archives under the cited name."""
+    """Pull cited files out of their archives, and copy files found under
+    another name, so each is uploaded under the name the document cites."""
     for b in drop.bundles:
         for archive, member, name in b.archived:
             path = target / b.paper_id / name
             extract(archive, member, path)
             b.supplements.append(path)
+        for source, name in b.renamed:
+            path = target / b.paper_id / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, path)
+            b.supplements.append(path)
         b.archived = []
+        b.renamed = []
 
 
 def upload(client: httpx.Client, b: PaperBundle) -> Optional[str]:
