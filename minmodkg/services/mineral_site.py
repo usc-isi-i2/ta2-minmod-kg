@@ -148,105 +148,321 @@ class MineralSiteService:
         """Create a mineral site."""
         with Session(self.engine, expire_on_commit=False) as session:
             session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            self.fn__create(session, site_and_inv)
+            session.commit()
 
-            if not site_and_inv.ms.has_dedup_site():
-                # **ALGO**
-                # Handle Axiom 1: All sites that have the same source id and record id must be
-                # linked automatically
-                sites_auto_linked_via_source_and_records = self._read_mineral_sites(
-                    session,
-                    self._select_mineral_site().where(
-                        MineralSite.source_id == site_and_inv.ms.source_id,
-                        MineralSite.record_id == site_and_inv.ms.record_id,
-                    ),
+    def fn__create(self, session: Session, site_and_inv: MineralSiteAndInventory):
+        """Create a mineral site in `session`, without committing."""
+        if not site_and_inv.ms.has_dedup_site():
+            # **ALGO**
+            # Handle Axiom 1: All sites that have the same source id and record id must be
+            # linked automatically
+            sites_auto_linked_via_source_and_records = self._read_mineral_sites(
+                session,
+                self._select_mineral_site().where(
+                    MineralSite.source_id == site_and_inv.ms.source_id,
+                    MineralSite.record_id == site_and_inv.ms.record_id,
+                ),
+            )
+            # Note that they must belong to the same dedup site because the data in our
+            # relational database is consistent.
+            assert (
+                len(sites_auto_linked_via_source_and_records) == 0
+                or len(
+                    {
+                        r.ms.dedup_site_id
+                        for r in sites_auto_linked_via_source_and_records
+                    }
                 )
-                # Note that they must belong to the same dedup site because the data in our
-                # relational database is consistent.
-                assert (
-                    len(sites_auto_linked_via_source_and_records) == 0
-                    or len(
-                        {
-                            r.ms.dedup_site_id
-                            for r in sites_auto_linked_via_source_and_records
-                        }
-                    )
-                    == 1
-                )
-
-                # **ALGO**
-                # mark that the new site is linked to the same dedup site
-                if len(sites_auto_linked_via_source_and_records) > 0:
-                    site_and_inv.ms.dedup_site_id = (
-                        sites_auto_linked_via_source_and_records[0].ms.dedup_site_id
-                    )
-                else:
-                    site_and_inv.ms.dedup_site_id = MineralSite.get_dedup_id(
-                        [site_and_inv.ms.site_id]
-                    )
-
-                existing_sites = sites_auto_linked_via_source_and_records
-            else:
-                # **ALGO**
-                # if the users provide the dedup site id, we need to link with all sites
-                # belong to this dedup site id.
-
-                # However: what if the dedup site id provided by the users is different from `sites_auto_linked_via_source_and_records`?
-                # this is rarely happen in practice, and if we merge them automatically, we may do it too fast and the users
-                # won't understand. Therefore, we should raise an error so they merge the dedup site first.
-                # Note: because of Axiom 1, we only need to fetch a single row.
-                single_sites_auto_linked_via_source_and_records = session.execute(
-                    select(MineralSite.site_id, MineralSite.dedup_site_id)
-                    .where(
-                        MineralSite.source_id == site_and_inv.ms.source_id,
-                        MineralSite.record_id == site_and_inv.ms.record_id,
-                    )
-                    .limit(1)
-                ).one_or_none()
-                if (
-                    single_sites_auto_linked_via_source_and_records is not None
-                    and site_and_inv.ms.dedup_site_id
-                    != single_sites_auto_linked_via_source_and_records[1]
-                ):
-                    raise ArgumentError(
-                        f"The new site are linked automatically with {single_sites_auto_linked_via_source_and_records[1]} via {single_sites_auto_linked_via_source_and_records[0]}. However, the dedup site id is different from the new site. Please merging the dedup site first."
-                    )
-
-                sites_with_same_dedup_id = self._read_mineral_sites(
-                    session,
-                    self._select_mineral_site().where(
-                        MineralSite.dedup_site_id == site_and_inv.ms.dedup_site_id
-                    ),
-                )
-                if len(sites_with_same_dedup_id) == 0:
-                    # the dedup site id is not found in the database, we should complain as they do something wrong.
-                    raise ArgumentError(
-                        f"The dedup site id {site_and_inv.ms.dedup_site_id} is not found in the database."
-                    )
-
-                existing_sites = sites_with_same_dedup_id
+                == 1
+            )
 
             # **ALGO**
-            # update the dedup mineral site in the database -- we can do better by using update_site function
-            # we do this first so that the dedup_site_id in MineralInventoryView is updated correctly
+            # mark that the new site is linked to the same dedup site
+            if len(sites_auto_linked_via_source_and_records) > 0:
+                site_and_inv.ms.dedup_site_id = (
+                    sites_auto_linked_via_source_and_records[0].ms.dedup_site_id
+                )
+            else:
+                site_and_inv.ms.dedup_site_id = MineralSite.get_dedup_id(
+                    [site_and_inv.ms.site_id]
+                )
+
+            existing_sites = sites_auto_linked_via_source_and_records
+        else:
+            # **ALGO**
+            # if the users provide the dedup site id, we need to link with all sites
+            # belong to this dedup site id.
+
+            # However: what if the dedup site id provided by the users is different from `sites_auto_linked_via_source_and_records`?
+            # this is rarely happen in practice, and if we merge them automatically, we may do it too fast and the users
+            # won't understand. Therefore, we should raise an error so they merge the dedup site first.
+            # Note: because of Axiom 1, we only need to fetch a single row.
+            single_sites_auto_linked_via_source_and_records = session.execute(
+                select(MineralSite.site_id, MineralSite.dedup_site_id)
+                .where(
+                    MineralSite.source_id == site_and_inv.ms.source_id,
+                    MineralSite.record_id == site_and_inv.ms.record_id,
+                )
+                .limit(1)
+            ).one_or_none()
+            if (
+                single_sites_auto_linked_via_source_and_records is not None
+                and site_and_inv.ms.dedup_site_id
+                != single_sites_auto_linked_via_source_and_records[1]
+            ):
+                raise ArgumentError(
+                    f"The new site are linked automatically with {single_sites_auto_linked_via_source_and_records[1]} via {single_sites_auto_linked_via_source_and_records[0]}. However, the dedup site id is different from the new site. Please merging the dedup site first."
+                )
+
+            sites_with_same_dedup_id = self._read_mineral_sites(
+                session,
+                self._select_mineral_site().where(
+                    MineralSite.dedup_site_id == site_and_inv.ms.dedup_site_id
+                ),
+            )
+            if len(sites_with_same_dedup_id) == 0:
+                # the dedup site id is not found in the database, we should complain as they do something wrong.
+                raise ArgumentError(
+                    f"The dedup site id {site_and_inv.ms.dedup_site_id} is not found in the database."
+                )
+
+            existing_sites = sites_with_same_dedup_id
+
+        # **ALGO**
+        # update the dedup mineral site in the database -- we can do better by using update_site function
+        # we do this first so that the dedup_site_id in MineralInventoryView is updated correctly
+        dedup_site = DedupMineralSite.from_sites(
+            existing_sites + [site_and_inv],
+            dedup_site_id=site_and_inv.ms.dedup_site_id,
+            crs_names=EntityService.get_instance().get_crs_name(),
+        )
+        if len(existing_sites) == 0:
+            session.add(dedup_site.dms)
+            session.add_all(dedup_site.invs)
+            session.flush()
+
+        # write the mineral site first, so that we have its id to update
+        # the inventories for dedup site as well
+        session.add(site_and_inv.ms)
+        session.flush()
+        session.refresh(site_and_inv.ms)
+        for inv in site_and_inv.invs:
+            inv.site_id = site_and_inv.ms.id
+
+        if len(existing_sites) > 0:
+            session.execute(dedup_site.dms.get_update_query())
+            # delete existing inventories and add them back...
+            # TODO: this is quite inefficient we can do better.
+            session.execute(
+                delete(DedupMineralInventoryView).where(
+                    DedupMineralInventoryView.dedup_site_id == dedup_site.dms.id
+                )
+            )
+            session.add_all(dedup_site.invs)
+
+        # **ALGO**
+        # insert the new site and its inventories into the database
+        session.add_all(site_and_inv.invs)
+        session.add(
+            EventLog.from_site_add(
+                site_and_inv, [ms.ms.site_id for ms in existing_sites]
+            )
+        )
+
+    def update(
+        self,
+        site_and_inv: MineralSiteAndInventory,
+        site_snapshot_id: Optional[int] = None,
+        edited_by: Optional[str] = None,
+    ):
+        with Session(self.engine, expire_on_commit=False) as session:
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            self.fn__update(session, site_and_inv, site_snapshot_id, edited_by)
+            session.commit()
+
+    def fn__update(
+        self,
+        session: Session,
+        site_and_inv: MineralSiteAndInventory,
+        site_snapshot_id: Optional[int] = None,
+        edited_by: Optional[str] = None,
+    ):
+        """Update a mineral site in `session`, without committing."""
+        # step -1: pull up the data and check to make sure that they don't change
+        # the dedup site information and if the site snapshot id matches
+        prev_dms_id, prev_snapshot_id = session.execute(
+            select(MineralSite.dedup_site_id, MineralSite.modified_at).where(
+                MineralSite.id == site_and_inv.ms.id
+            )
+        ).one()
+        if (
+            site_and_inv.ms.has_dedup_site()
+            and prev_dms_id != site_and_inv.ms.dedup_site_id
+        ):
+            raise UnsupportOperationError(
+                f"This service does not support updating dedup site id (`{prev_dms_id}` vs `{site_and_inv.ms.dedup_site_id}`), use `update_same_as` instead."
+            )
+        site_and_inv.ms.dedup_site_id = prev_dms_id
+        if site_snapshot_id is not None and prev_snapshot_id != site_snapshot_id:
+            raise ExpiredSnapshotIdError(
+                f"The new snapshot of the site is {prev_snapshot_id}"
+            )
+
+        (prev_site,) = self._read_mineral_sites(
+            session,
+            self._select_mineral_site().where(MineralSite.id == site_and_inv.ms.id),
+        )
+        # before any write: the update below also refreshes prev_site
+        changed = changed_fields(prev_site, site_and_inv)
+
+        # step 0: we clean up the mineral inventory views of the site
+        session.execute(
+            delete(MineralInventoryView).where(
+                MineralInventoryView.site_id == site_and_inv.ms.id
+            )
+        )
+
+        # step 1: retrieve related information that can be used to construct a dedup site
+        query = self._select_mineral_site().where(
+            MineralSite.dedup_site_id == site_and_inv.ms.dedup_site_id
+        )
+
+        all_sites = [
+            msi
+            for msi in self._read_mineral_sites(session, query)
+            if msi.ms.id != site_and_inv.ms.id
+        ]
+        all_sites.append(site_and_inv)
+        dms = DedupMineralSite.from_sites(
+            all_sites,
+            dedup_site_id=site_and_inv.ms.dedup_site_id,
+            crs_names=EntityService.get_instance().get_crs_name(),
+        )
+
+        # step 2: write data
+        # write the dedup mineral site first
+        session.execute(dms.dms.get_update_query())
+        # delete existing inventories and add them back...
+        # TODO: this is quite inefficient we can do better.
+        session.execute(
+            delete(DedupMineralInventoryView).where(
+                DedupMineralInventoryView.dedup_site_id == dms.dms.id
+            )
+        )
+        session.add_all(dms.invs)
+
+        # write the mineral site and its inventories
+        session.execute(site_and_inv.ms.get_update_query())
+        update_invs = []
+        for inv in site_and_inv.invs:
+            if inv.id is not None:
+                update_invs.append(inv.get_update_args())
+            else:
+                session.add(inv)
+        if len(update_invs) > 0:
+            session.execute(update(MineralInventoryView), update_invs)
+        session.add(EventLog.from_site_update(site_and_inv, edited_by, changed))
+
+    def update_same_as(
+        self, user_uri: str, groups: list[list[InternalID]]
+    ) -> list[InternalID]:
+        with Session(self.engine) as session:
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            output = self.fn__update_same_as(session, user_uri, groups)
+            session.commit()
+        return output
+
+    def fn__update_same_as(
+        self, session: Session, user_uri: str, groups: list[list[InternalID]]
+    ) -> list[InternalID]:
+        """Update same-as links in `session`, without committing."""
+        output = []
+        # **ALGO**
+        # retrieve all dedup sites that are affected by this update
+        # because of AXIOM 1, sites that have the same source id and record id will belong to the same
+        # dedup sites, so we won't miss anything by querying by the dedup ids
+        affected_site_ids = {msid for grp in groups for msid in grp}
+        assert len(affected_site_ids) == sum(len(grp) for grp in groups)
+
+        affected_dedup_ids: set[InternalID] = set(
+            session.execute(
+                select(MineralSite.dedup_site_id)
+                .distinct()
+                .where(MineralSite.site_id.in_(affected_site_ids))
+            ).scalars()
+        )
+
+        # **ALGO**
+        # retrieve all sites info that are affected by this update
+        affected_sites = self._read_mineral_sites(
+            session,
+            self._select_mineral_site().where(
+                MineralSite.site_id.in_(affected_site_ids)
+            ),
+        )
+        id2msi = {msi.ms.site_id: msi for msi in affected_sites}
+
+        # **ALGO**
+        # we must ensure that the update is comply with AXIOM 1
+        site_id_to_group = {
+            msid: grp_idx for grp_idx, grp in enumerate(groups) for msid in grp
+        }
+        for lst_ms in makedict.group_keys(
+            ((_ms.ms.source_id, _ms.ms.record_id), _ms) for _ms in affected_sites
+        ).values():
+            grp_idx = site_id_to_group[lst_ms[0].ms.site_id]
+            for ms in lst_ms[1:]:
+                if site_id_to_group[ms.ms.site_id] != grp_idx:
+                    raise ArgumentError(
+                        f"Site {ms.ms.site_id} is marked as different from {lst_ms[0].ms.site_id} but they should be the same."
+                    )
+
+        # **ALGO**
+        # we must ensure that the provided links are complete, no more missing links
+        db_affected_site_ids = {msi.ms.site_id for msi in affected_sites}
+        if affected_site_ids != db_affected_site_ids:
+            raise ArgumentError(
+                f"Affected sites by this update are different from the list of provided sites: {db_affected_site_ids.symmetric_difference(affected_site_ids)}"
+            )
+
+        # **ALGO**
+        # compute a mapping from internal ID to a list of internal IDs that are previously marked as the same but now are different.
+        # needed as this information is required by the event log
+        diff_groups: dict[InternalID, list[InternalID]] = defaultdict(list)
+        old_dedup_to_msis = makedict.group_keys(
+            (msi.ms.dedup_site_id, msi) for msi in affected_sites
+        )
+        for msis in old_dedup_to_msis.values():
+            for msi in msis:
+                diff_groups[msi.ms.site_id] = [
+                    other_msi.ms.site_id
+                    for other_msi in msis
+                    if site_id_to_group[msi.ms.site_id]
+                    != site_id_to_group[other_msi.ms.site_id]
+                ]
+
+        # **ALGO**
+        # now perform the update on the groups
+        for grp_idx, group in enumerate(groups):
+            # **ALGO**
+            # recalculate the dedup site id, while this may not be optimal, it ensures that when we restore from
+            # the backup, the dedup site id is always the same
+            dedup_site_id = MineralSite.get_dedup_id(group)
+
+            # **ALGO**
+            # update the dedup site
+            group_msi = [id2msi[site_id] for site_id in group]
             dedup_site = DedupMineralSite.from_sites(
-                existing_sites + [site_and_inv],
-                dedup_site_id=site_and_inv.ms.dedup_site_id,
+                group_msi,
+                dedup_site_id=dedup_site_id,
                 crs_names=EntityService.get_instance().get_crs_name(),
             )
-            if len(existing_sites) == 0:
+            if dedup_site_id not in affected_dedup_ids:
                 session.add(dedup_site.dms)
                 session.add_all(dedup_site.invs)
                 session.flush()
-
-            # write the mineral site first, so that we have its id to update
-            # the inventories for dedup site as well
-            session.add(site_and_inv.ms)
-            session.flush()
-            session.refresh(site_and_inv.ms)
-            for inv in site_and_inv.invs:
-                inv.site_id = site_and_inv.ms.id
-
-            if len(existing_sites) > 0:
+            else:
                 session.execute(dedup_site.dms.get_update_query())
                 # delete existing inventories and add them back...
                 # TODO: this is quite inefficient we can do better.
@@ -258,222 +474,20 @@ class MineralSiteService:
                 session.add_all(dedup_site.invs)
 
             # **ALGO**
-            # insert the new site and its inventories into the database
-            session.add_all(site_and_inv.invs)
-            session.add(
-                EventLog.from_site_add(
-                    site_and_inv, [ms.ms.site_id for ms in existing_sites]
-                )
-            )
-
-            # step 3: commit data
-            session.commit()
-
-    def update(
-        self,
-        site_and_inv: MineralSiteAndInventory,
-        site_snapshot_id: Optional[int] = None,
-        edited_by: Optional[str] = None,
-    ):
-        with Session(self.engine, expire_on_commit=False) as session:
-            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-
-            # step -1: pull up the data and check to make sure that they don't change
-            # the dedup site information and if the site snapshot id matches
-            prev_dms_id, prev_snapshot_id = session.execute(
-                select(MineralSite.dedup_site_id, MineralSite.modified_at).where(
-                    MineralSite.id == site_and_inv.ms.id
-                )
-            ).one()
-            if (
-                site_and_inv.ms.has_dedup_site()
-                and prev_dms_id != site_and_inv.ms.dedup_site_id
-            ):
-                raise UnsupportOperationError(
-                    f"This service does not support updating dedup site id (`{prev_dms_id}` vs `{site_and_inv.ms.dedup_site_id}`), use `update_same_as` instead."
-                )
-            site_and_inv.ms.dedup_site_id = prev_dms_id
-            if site_snapshot_id is not None and prev_snapshot_id != site_snapshot_id:
-                raise ExpiredSnapshotIdError(
-                    f"The new snapshot of the site is {prev_snapshot_id}"
-                )
-
-            (prev_site,) = self._read_mineral_sites(
-                session,
-                self._select_mineral_site().where(MineralSite.id == site_and_inv.ms.id),
-            )
-            # before any write: the update below also refreshes prev_site
-            changed = changed_fields(prev_site, site_and_inv)
-
-            # step 0: we clean up the mineral inventory views of the site
+            # update the mineral sites and their inventories
             session.execute(
-                delete(MineralInventoryView).where(
-                    MineralInventoryView.site_id == site_and_inv.ms.id
-                )
+                update(MineralSite)
+                .where(MineralSite.site_id.in_(group))
+                .values(dedup_site_id=dedup_site_id)
             )
+            output.append(dedup_site_id)
 
-            # step 1: retrieve related information that can be used to construct a dedup site
-            query = self._select_mineral_site().where(
-                MineralSite.dedup_site_id == site_and_inv.ms.dedup_site_id
+        session.execute(
+            delete(DedupMineralSite).where(
+                DedupMineralSite.id.in_(set(affected_dedup_ids).difference(output))
             )
-
-            all_sites = [
-                msi
-                for msi in self._read_mineral_sites(session, query)
-                if msi.ms.id != site_and_inv.ms.id
-            ]
-            all_sites.append(site_and_inv)
-            dms = DedupMineralSite.from_sites(
-                all_sites,
-                dedup_site_id=site_and_inv.ms.dedup_site_id,
-                crs_names=EntityService.get_instance().get_crs_name(),
-            )
-
-            # step 2: write data
-            # write the dedup mineral site first
-            session.execute(dms.dms.get_update_query())
-            # delete existing inventories and add them back...
-            # TODO: this is quite inefficient we can do better.
-            session.execute(
-                delete(DedupMineralInventoryView).where(
-                    DedupMineralInventoryView.dedup_site_id == dms.dms.id
-                )
-            )
-            session.add_all(dms.invs)
-
-            # write the mineral site and its inventories
-            session.execute(site_and_inv.ms.get_update_query())
-            update_invs = []
-            for inv in site_and_inv.invs:
-                if inv.id is not None:
-                    update_invs.append(inv.get_update_args())
-                else:
-                    session.add(inv)
-            if len(update_invs) > 0:
-                session.execute(update(MineralInventoryView), update_invs)
-            session.add(EventLog.from_site_update(site_and_inv, edited_by, changed))
-
-            # step 3: commit data
-            session.commit()
-
-    def update_same_as(
-        self, user_uri: str, groups: list[list[InternalID]]
-    ) -> list[InternalID]:
-        output = []
-        with Session(self.engine) as session:
-            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-
-            # **ALGO**
-            # retrieve all dedup sites that are affected by this update
-            # because of AXIOM 1, sites that have the same source id and record id will belong to the same
-            # dedup sites, so we won't miss anything by querying by the dedup ids
-            affected_site_ids = {msid for grp in groups for msid in grp}
-            assert len(affected_site_ids) == sum(len(grp) for grp in groups)
-
-            affected_dedup_ids: set[InternalID] = set(
-                session.execute(
-                    select(MineralSite.dedup_site_id)
-                    .distinct()
-                    .where(MineralSite.site_id.in_(affected_site_ids))
-                ).scalars()
-            )
-
-            # **ALGO**
-            # retrieve all sites info that are affected by this update
-            affected_sites = self._read_mineral_sites(
-                session,
-                self._select_mineral_site().where(
-                    MineralSite.site_id.in_(affected_site_ids)
-                ),
-            )
-            id2msi = {msi.ms.site_id: msi for msi in affected_sites}
-
-            # **ALGO**
-            # we must ensure that the update is comply with AXIOM 1
-            site_id_to_group = {
-                msid: grp_idx for grp_idx, grp in enumerate(groups) for msid in grp
-            }
-            for lst_ms in makedict.group_keys(
-                ((_ms.ms.source_id, _ms.ms.record_id), _ms) for _ms in affected_sites
-            ).values():
-                grp_idx = site_id_to_group[lst_ms[0].ms.site_id]
-                for ms in lst_ms[1:]:
-                    if site_id_to_group[ms.ms.site_id] != grp_idx:
-                        raise ArgumentError(
-                            f"Site {ms.ms.site_id} is marked as different from {lst_ms[0].ms.site_id} but they should be the same."
-                        )
-
-            # **ALGO**
-            # we must ensure that the provided links are complete, no more missing links
-            db_affected_site_ids = {msi.ms.site_id for msi in affected_sites}
-            if affected_site_ids != db_affected_site_ids:
-                raise ArgumentError(
-                    f"Affected sites by this update are different from the list of provided sites: {db_affected_site_ids.symmetric_difference(affected_site_ids)}"
-                )
-
-            # **ALGO**
-            # compute a mapping from internal ID to a list of internal IDs that are previously marked as the same but now are different.
-            # needed as this information is required by the event log
-            diff_groups: dict[InternalID, list[InternalID]] = defaultdict(list)
-            old_dedup_to_msis = makedict.group_keys(
-                (msi.ms.dedup_site_id, msi) for msi in affected_sites
-            )
-            for msis in old_dedup_to_msis.values():
-                for msi in msis:
-                    diff_groups[msi.ms.site_id] = [
-                        other_msi.ms.site_id
-                        for other_msi in msis
-                        if site_id_to_group[msi.ms.site_id]
-                        != site_id_to_group[other_msi.ms.site_id]
-                    ]
-
-            # **ALGO**
-            # now perform the update on the groups
-            for grp_idx, group in enumerate(groups):
-                # **ALGO**
-                # recalculate the dedup site id, while this may not be optimal, it ensures that when we restore from
-                # the backup, the dedup site id is always the same
-                dedup_site_id = MineralSite.get_dedup_id(group)
-
-                # **ALGO**
-                # update the dedup site
-                group_msi = [id2msi[site_id] for site_id in group]
-                dedup_site = DedupMineralSite.from_sites(
-                    group_msi,
-                    dedup_site_id=dedup_site_id,
-                    crs_names=EntityService.get_instance().get_crs_name(),
-                )
-                if dedup_site_id not in affected_dedup_ids:
-                    session.add(dedup_site.dms)
-                    session.add_all(dedup_site.invs)
-                    session.flush()
-                else:
-                    session.execute(dedup_site.dms.get_update_query())
-                    # delete existing inventories and add them back...
-                    # TODO: this is quite inefficient we can do better.
-                    session.execute(
-                        delete(DedupMineralInventoryView).where(
-                            DedupMineralInventoryView.dedup_site_id == dedup_site.dms.id
-                        )
-                    )
-                    session.add_all(dedup_site.invs)
-
-                # **ALGO**
-                # update the mineral sites and their inventories
-                session.execute(
-                    update(MineralSite)
-                    .where(MineralSite.site_id.in_(group))
-                    .values(dedup_site_id=dedup_site_id)
-                )
-                output.append(dedup_site_id)
-
-            session.execute(
-                delete(DedupMineralSite).where(
-                    DedupMineralSite.id.in_(set(affected_dedup_ids).difference(output))
-                )
-            )
-            session.add(EventLog.from_same_as_update(user_uri, groups, diff_groups))
-            session.commit()
+        )
+        session.add(EventLog.from_same_as_update(user_uri, groups, diff_groups))
         return output
 
     def find_dedup_mineral_sites(

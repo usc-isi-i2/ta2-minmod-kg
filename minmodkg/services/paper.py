@@ -34,7 +34,7 @@ from minmodkg.models.kgrel.sample_element import (
     replace_sample_elements,
 )
 from minmodkg.models.kgrel.views.mineral_inventory_view import MineralInventoryView
-from minmodkg.services.mineral_site import MineralSiteService
+from minmodkg.services.mineral_site import ArgumentError, MineralSiteService
 from minmodkg.services.sync.geochem_listener import GeoChemJournal
 from minmodkg.transformations import make_sample_id
 from minmodkg.typing import InternalID
@@ -56,6 +56,32 @@ class NotInPaperError(Exception):
 
 class InvalidMoveError(Exception):
     """A move the current state of the samples or deposits doesn't allow."""
+
+
+class GroupMoves:
+    """MinMod deposit group ids as one request changes them. A group a site
+    left goes on under the id of what remains of it, None when nothing does;
+    a group a site joined goes on under the joined group's id."""
+
+    def __init__(self):
+        self.ids: dict[InternalID, Optional[InternalID]] = {}
+
+    def changed(self, old: InternalID, new: Optional[InternalID]) -> None:
+        for k, v in self.ids.items():
+            if v == old:
+                self.ids[k] = new
+        self.ids[old] = new
+
+    def resolve(self, group: InternalID) -> Optional[InternalID]:
+        return self.ids.get(group, group)
+
+
+def requested_group(site: MineralSiteAndInventory) -> Optional[InternalID]:
+    """The MinMod deposit group the request puts a site in, taken off the
+    site: its dedup id is set by moving it between groups, not by writing it."""
+    group = site.ms.dedup_site_id if site.ms.has_dedup_site() else None
+    site.ms.dedup_site_id = ""
+    return group
 
 
 @dataclass
@@ -276,25 +302,33 @@ class PaperService:
         return samples, total
 
     def add_deposit(self, paper: Paper, site: MineralSiteAndInventory) -> None:
-        """Add a geochem-hmi site to the paper. Refused when any site, removed
-        or not, already has the paper's source_id and the same record_id, or
-        the same site id (record ids that differ only in punctuation share one)."""
-        with Session(self.engine) as session:
-            taken = session.execute(
-                select(MineralSite.site_id).where(
-                    or_(
-                        (MineralSite.source_id == paper.source_id)
-                        & (MineralSite.record_id == site.ms.record_id),
-                        MineralSite.site_id == site.ms.site_id,
-                    )
+        """Add a geochem-hmi site to the paper."""
+        with Session(self.engine, expire_on_commit=False) as session:
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            self.check_new_deposit(session, paper, site)
+            MineralSiteService(self.engine).fn__create(session, site)
+            session.commit()
+
+    def check_new_deposit(
+        self, session: Session, paper: Paper, site: MineralSiteAndInventory
+    ) -> None:
+        """Refuse a new site when any site, removed or not, already has the
+        paper's source_id and the same record_id, or the same site id (record
+        ids that differ only in punctuation share one)."""
+        taken = session.execute(
+            select(MineralSite.site_id).where(
+                or_(
+                    (MineralSite.source_id == paper.source_id)
+                    & (MineralSite.record_id == site.ms.record_id),
+                    MineralSite.site_id == site.ms.site_id,
                 )
-            ).first()
+            )
+        ).first()
         if taken is not None:
             raise PaperConflictError(
                 f"paper {paper.paper_id!r} already has a deposit with record_id "
                 f"{site.ms.record_id!r}"
             )
-        MineralSiteService(self.engine).create(site)
 
     def move_samples(
         self,
@@ -310,113 +344,423 @@ class PaperService:
         (old id, new id) pairs in request order."""
         if not sample_ids:
             raise InvalidMoveError("sample_ids is empty")
+        with Session(self.engine, expire_on_commit=False) as session:
+            moved = self.fn__move_samples(
+                session, paper, sample_ids, target_site_id, user_uri
+            )
+            session.commit()
+        return moved
+
+    def fn__move_samples(
+        self,
+        session: Session,
+        paper: Paper,
+        sample_ids: list[InternalID],
+        target_site_id: InternalID,
+        user_uri: str,
+    ) -> list[tuple[InternalID, InternalID]]:
+        """Move samples in `session`, without committing."""
         if len(set(sample_ids)) != len(sample_ids):
             raise InvalidMoveError("a sample is listed more than once")
 
         now = format_datetime(datetime.now(timezone.utc))
         now_ns = time.time_ns()
-        with Session(self.engine, expire_on_commit=False) as session:
-            target = session.execute(
-                select(MineralSite).where(
-                    MineralSite.site_id == target_site_id, *self.paper_sites(paper)
-                )
-            ).scalar_one_or_none()
-            if target is None:
-                raise NotInPaperError(
-                    f"{target_site_id!r} is not a deposit of paper {paper.paper_id!r}"
-                )
-            if target.is_deleted:
-                raise InvalidMoveError(f"deposit {target_site_id!r} is removed")
+        target = session.execute(
+            select(MineralSite).where(
+                MineralSite.site_id == target_site_id, *self.paper_sites(paper)
+            )
+        ).scalar_one_or_none()
+        if target is None:
+            raise NotInPaperError(
+                f"{target_site_id!r} is not a deposit of paper {paper.paper_id!r}"
+            )
+        if target.is_deleted:
+            raise InvalidMoveError(f"deposit {target_site_id!r} is removed")
 
-            found = {
-                s.public_id: s
-                for s in session.execute(
-                    select(Sample)
-                    .join(MineralSite, MineralSite.site_id == Sample.mineral_site_id)
-                    .where(Sample.public_id.in_(sample_ids), *self.paper_sites(paper))
-                ).scalars()
+        found = {
+            s.public_id: s
+            for s in session.execute(
+                select(Sample)
+                .join(MineralSite, MineralSite.site_id == Sample.mineral_site_id)
+                .where(Sample.public_id.in_(sample_ids), *self.paper_sites(paper))
+            ).scalars()
+        }
+        missing = [i for i in sample_ids if i not in found]
+        if missing:
+            raise NotInPaperError(
+                f"not samples of paper {paper.paper_id!r}: {', '.join(missing)}"
+            )
+        for i in sample_ids:
+            if found[i].is_deleted:
+                raise InvalidMoveError(f"sample {i!r} is removed")
+            if found[i].mineral_site_id == target_site_id:
+                raise InvalidMoveError(f"sample {i!r} is already on the target")
+
+        new_ids = {
+            i: make_sample_id(target_site_id, found[i].sample_id) for i in sample_ids
+        }
+        if len(set(new_ids.values())) != len(new_ids):
+            raise PaperConflictError(
+                "two of the samples have the same sample_id, so they would "
+                "become one sample on the target"
+            )
+        existing = {
+            s.public_id: s
+            for s in session.execute(
+                select(Sample).where(Sample.public_id.in_(list(new_ids.values())))
+            ).scalars()
+        }
+        for i, new_id in new_ids.items():
+            if new_id in existing and not existing[new_id].is_deleted:
+                raise PaperConflictError(
+                    f"deposit {target_site_id!r} already has a sample with "
+                    f"sample_id {found[i].sample_id!r}"
+                )
+
+        moved, written, events = [], [], []
+        for i in sample_ids:
+            old = found[i]
+            copy_data = {
+                **old.to_dict(),
+                "public_id": new_ids[i],
+                "mineral_site_id": target_site_id,
+                "is_deleted": False,
+                "modified_at": now_ns,
             }
-            missing = [i for i in sample_ids if i not in found]
+            for key in ("id", "deleted_by", "deleted_at"):
+                copy_data.pop(key, None)
+            copy = Sample.from_dict(copy_data)
+            copy.edit_history = list(old.edit_history) + [
+                EditEvent(
+                    updated_by=user_uri,
+                    updated_at=now,
+                    changed_properties=[NS_GCO.uristr("has_sample")],
+                )
+            ]
+            reused = existing.get(new_ids[i])
+            if reused is not None:
+                copy.id = reused.id
+                session.execute(copy.get_update_query())
+                events.append(EventLog.from_sample_update(copy))
+            else:
+                session.add(copy)
+                session.flush()
+                events.append(EventLog.from_sample_add(copy))
+
+            old.is_deleted = True
+            old.deleted_by = user_uri
+            old.deleted_at = now
+            old.modified_at = now_ns
+            old.edit_history = list(old.edit_history) + [
+                EditEvent(
+                    updated_by=user_uri,
+                    updated_at=now,
+                    changed_properties=[NS_GCO.uristr("is_deleted")],
+                )
+            ]
+            events.append(EventLog.from_sample_update(old))
+            written += [copy, old]
+            moved.append((i, new_ids[i]))
+
+        session.flush()
+        replace_sample_elements(session, written)
+        session.add_all(events)
+        return moved
+
+    def fn__live_deposit(self, session: Session, paper: Paper, site_id: InternalID):
+        """The paper's deposit `site_id` (id, source_id, record_id), refused
+        when it isn't the paper's or is removed."""
+        row = session.execute(
+            select(
+                MineralSite.id,
+                MineralSite.source_id,
+                MineralSite.record_id,
+                MineralSite.is_deleted,
+            ).where(MineralSite.site_id == site_id, *self.paper_sites(paper))
+        ).one_or_none()
+        if row is None:
+            raise NotInPaperError(
+                f"{site_id!r} is not a deposit of paper {paper.paper_id!r}"
+            )
+        if row.is_deleted:
+            raise InvalidMoveError(f"deposit {site_id!r} is removed")
+        return row
+
+    def fn__leave_group(
+        self, session: Session, site_id: InternalID, user_uri: str, moves: GroupMoves
+    ) -> None:
+        """Take a site out of its MinMod deposit group, with the sites sharing
+        its source and record id, which always stay together."""
+        source_id, record_id, old_group = session.execute(
+            select(
+                MineralSite.source_id, MineralSite.record_id, MineralSite.dedup_site_id
+            ).where(MineralSite.site_id == site_id)
+        ).one()
+        group = session.execute(
+            select(
+                MineralSite.site_id, MineralSite.source_id, MineralSite.record_id
+            ).where(MineralSite.dedup_site_id == old_group)
+        ).all()
+        stay = [
+            r.site_id
+            for r in group
+            if (r.source_id, r.record_id) == (source_id, record_id)
+        ]
+        others = [r.site_id for r in group if r.site_id not in stay]
+        if not others:
+            moves.changed(old_group, None)
+            return
+        _, rest = MineralSiteService(self.engine).fn__update_same_as(
+            session, user_uri, [stay, others]
+        )
+        moves.changed(old_group, rest)
+
+    def fn__join_group(
+        self,
+        session: Session,
+        site_id: InternalID,
+        group: InternalID,
+        user_uri: str,
+        moves: GroupMoves,
+    ) -> None:
+        """Put a site, with the sites sharing its source and record id, in the
+        MinMod deposit group `group` (an id from before this request)."""
+        target = moves.resolve(group)
+        if target is None:
+            raise InvalidMoveError(
+                f"{site_id!r} can't join MinMod deposit {group!r}: only deposits "
+                "removed or split off here were in it"
+            )
+        current = session.execute(
+            select(MineralSite.dedup_site_id).where(MineralSite.site_id == site_id)
+        ).scalar_one()
+        if current == target:
+            return
+        self.fn__leave_group(session, site_id, user_uri, moves)
+        alone = session.execute(
+            select(MineralSite.dedup_site_id).where(MineralSite.site_id == site_id)
+        ).scalar_one()
+        stay = list(
+            session.execute(
+                select(MineralSite.site_id).where(MineralSite.dedup_site_id == alone)
+            ).scalars()
+        )
+        members = list(
+            session.execute(
+                select(MineralSite.site_id).where(MineralSite.dedup_site_id == target)
+            ).scalars()
+        )
+        if not members:
+            raise ArgumentError(f"MinMod deposit {group!r} is not found")
+        (joined,) = MineralSiteService(self.engine).fn__update_same_as(
+            session, user_uri, [members + stay]
+        )
+        moves.changed(target, joined)
+
+    def fn__place(
+        self,
+        session: Session,
+        paper: Paper,
+        site: MineralSiteAndInventory,
+        group: Optional[InternalID],
+        user_uri: str,
+        moves: GroupMoves,
+    ) -> None:
+        """Add a deposit to the paper, or bring back the removed one with its
+        id, so a split or merge can be undone; then put it in `group` (an id
+        from before this request), or in no group with other sites."""
+        site_service = MineralSiteService(self.engine)
+        rows = session.execute(
+            select(
+                MineralSite.id,
+                MineralSite.site_id,
+                MineralSite.is_deleted,
+                MineralSite.created_by,
+            ).where(
+                or_(
+                    (MineralSite.source_id == paper.source_id)
+                    & (MineralSite.record_id == site.ms.record_id),
+                    MineralSite.site_id == site.ms.site_id,
+                )
+            )
+        ).all()
+        if not rows:
+            site.ms.dedup_site_id = ""
+            if group is not None:
+                target = moves.resolve(group)
+                if target is None:
+                    raise InvalidMoveError(
+                        f"{site.ms.site_id!r} can't join MinMod deposit {group!r}: "
+                        "only deposits removed or split off here were in it"
+                    )
+                site.ms.dedup_site_id = target
+            site_service.fn__create(session, site)
+            session.flush()
+            return
+        (row,) = rows if len(rows) == 1 else (None,)
+        if (
+            row is None
+            or row.site_id != site.ms.site_id
+            or not row.is_deleted
+            or row.created_by != USER_URI
+        ):
+            raise PaperConflictError(
+                f"paper {paper.paper_id!r} already has a deposit with record_id "
+                f"{site.ms.record_id!r}"
+            )
+        site.ms.dedup_site_id = ""
+        site.set_id(row.id)
+        site_service.fn__update(session, site, edited_by=user_uri)
+        # loaded objects still have it removed
+        session.flush()
+        session.expire_all()
+        if group is None:
+            self.fn__leave_group(session, site.ms.site_id, user_uri, moves)
+        else:
+            self.fn__join_group(session, site.ms.site_id, group, user_uri, moves)
+
+    def split(
+        self,
+        paper: Paper,
+        original: MineralSiteAndInventory,
+        snapshot_id: Optional[int],
+        parts: list[tuple[MineralSiteAndInventory, list[InternalID]]],
+        user_uri: str,
+    ) -> list[list[tuple[InternalID, InternalID]]]:
+        """Split a deposit of the paper, all or none, in one transaction.
+        `original` is the deposit as it should be afterwards (removed when
+        is_deleted, and then every live sample must go to a part). It leaves
+        its MinMod deposit group unless its dedup_site_uri names the group to
+        be in; a removed one always leaves. Each part is added, or brought back
+        if it was removed, in the group its dedup_site_uri names, and its
+        samples are moved to it. Group ids are those from before the split.
+        Returns the (old id, new id) pairs per part."""
+        site_id = original.ms.site_id
+        if not parts:
+            raise InvalidMoveError("new is empty")
+        part_ids = [p.ms.site_id for p, _ in parts]
+        if site_id in part_ids or len(set(part_ids)) != len(part_ids):
+            raise PaperConflictError("the new deposits need distinct record ids")
+        requested = [i for _, ids in parts for i in ids]
+        if len(set(requested)) != len(requested):
+            raise InvalidMoveError("a sample is listed more than once")
+        group = requested_group(original)
+        part_groups = [requested_group(p) for p, _ in parts]
+
+        site_service = MineralSiteService(self.engine)
+        with Session(self.engine, expire_on_commit=False) as session:
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            current = self.fn__live_deposit(session, paper, site_id)
+
+            on_site = dict(
+                session.execute(
+                    select(Sample.public_id, Sample.is_deleted).where(
+                        Sample.mineral_site_id == site_id
+                    )
+                ).all()
+            )
+            missing = [i for i in requested if i not in on_site]
             if missing:
                 raise NotInPaperError(
-                    f"not samples of paper {paper.paper_id!r}: {', '.join(missing)}"
+                    f"not samples of deposit {site_id!r}: {', '.join(missing)}"
                 )
-            for i in sample_ids:
-                if found[i].is_deleted:
-                    raise InvalidMoveError(f"sample {i!r} is removed")
-                if found[i].mineral_site_id == target_site_id:
-                    raise InvalidMoveError(f"sample {i!r} is already on the target")
+            if original.ms.is_deleted:
+                left = sorted(
+                    i
+                    for i, removed in on_site.items()
+                    if not removed and i not in requested
+                )
+                if left:
+                    raise InvalidMoveError(
+                        f"deposit {site_id!r} is removed, so each of its samples "
+                        f"must go to a new deposit; not assigned: {', '.join(left)}"
+                    )
 
-            new_ids = {
-                i: make_sample_id(target_site_id, found[i].sample_id)
-                for i in sample_ids
-            }
-            if len(set(new_ids.values())) != len(new_ids):
-                raise PaperConflictError(
-                    "two of the samples have the same sample_id, so they would "
-                    "become one sample on the target"
+            moves = GroupMoves()
+            if group is None or original.ms.is_deleted:
+                self.fn__leave_group(session, site_id, user_uri, moves)
+            else:
+                self.fn__join_group(session, site_id, group, user_uri, moves)
+            original.set_id(current.id)
+            site_service.fn__update(session, original, snapshot_id, edited_by=user_uri)
+
+            moved = []
+            for (part, sample_ids), part_group in zip(parts, part_groups):
+                self.fn__place(session, paper, part, part_group, user_uri, moves)
+                moved.append(
+                    self.fn__move_samples(
+                        session, paper, sample_ids, part.ms.site_id, user_uri
+                    )
+                    if sample_ids
+                    else []
                 )
-            existing = {
-                s.public_id: s
-                for s in session.execute(
-                    select(Sample).where(Sample.public_id.in_(list(new_ids.values())))
+            session.commit()
+        return moved
+
+    def merge(
+        self,
+        paper: Paper,
+        target_id: InternalID,
+        target: Optional[MineralSiteAndInventory],
+        create: bool,
+        snapshot_id: Optional[int],
+        removed: list[tuple[MineralSiteAndInventory, int]],
+        user_uri: str,
+    ) -> list[tuple[InternalID, InternalID]]:
+        """Merge deposits of the paper into `target_id`, all or none, in one
+        transaction. With `create` the target is the site `target`, added or
+        brought back if it was removed; otherwise it is an existing deposit,
+        updated from `target` unless that is None. `removed` are the other
+        deposits as they should be afterwards (removed), each with its
+        snapshot id: their live samples move to the target and they leave
+        their MinMod deposit groups. The target goes in the group its
+        dedup_site_uri names (an id from before the merge); without one an
+        existing target stays where it is and a new one is in no group.
+        Returns the (old id, new id) pairs of the moved samples."""
+        removed_ids = [r.ms.site_id for r, _ in removed]
+        if not removed_ids:
+            raise InvalidMoveError("there is nothing to merge into the target")
+        if target_id in removed_ids or len(set(removed_ids)) != len(removed_ids):
+            raise InvalidMoveError("a deposit is listed more than once")
+        group = requested_group(target) if target is not None else None
+
+        site_service = MineralSiteService(self.engine)
+        with Session(self.engine, expire_on_commit=False) as session:
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            if not create:
+                target_row = self.fn__live_deposit(session, paper, target_id)
+            rows = [self.fn__live_deposit(session, paper, i) for i in removed_ids]
+
+            sample_ids = []
+            for i in removed_ids:
+                sample_ids += session.execute(
+                    select(Sample.public_id)
+                    .where(Sample.mineral_site_id == i, Sample.is_deleted.is_(False))
+                    .order_by(Sample.public_id)
                 ).scalars()
-            }
-            for i, new_id in new_ids.items():
-                if new_id in existing and not existing[new_id].is_deleted:
-                    raise PaperConflictError(
-                        f"deposit {target_site_id!r} already has a sample with "
-                        f"sample_id {found[i].sample_id!r}"
-                    )
 
-            moved, written, events = [], [], []
-            for i in sample_ids:
-                old = found[i]
-                copy_data = {
-                    **old.to_dict(),
-                    "public_id": new_ids[i],
-                    "mineral_site_id": target_site_id,
-                    "is_deleted": False,
-                    "modified_at": now_ns,
-                }
-                for key in ("id", "deleted_by", "deleted_at"):
-                    copy_data.pop(key, None)
-                copy = Sample.from_dict(copy_data)
-                copy.edit_history = list(old.edit_history) + [
-                    EditEvent(
-                        updated_by=user_uri,
-                        updated_at=now,
-                        changed_properties=[NS_GCO.uristr("has_sample")],
-                    )
-                ]
-                reused = existing.get(new_ids[i])
-                if reused is not None:
-                    copy.id = reused.id
-                    session.execute(copy.get_update_query())
-                    events.append(EventLog.from_sample_update(copy))
-                else:
-                    session.add(copy)
-                    session.flush()
-                    events.append(EventLog.from_sample_add(copy))
+            moves = GroupMoves()
+            for i in removed_ids:
+                self.fn__leave_group(session, i, user_uri, moves)
+            if create:
+                assert target is not None
+                self.fn__place(session, paper, target, group, user_uri, moves)
+            elif target is not None:
+                target.set_id(target_row.id)
+                site_service.fn__update(
+                    session, target, snapshot_id, edited_by=user_uri
+                )
+                if group is not None:
+                    self.fn__join_group(session, target_id, group, user_uri, moves)
 
-                old.is_deleted = True
-                old.deleted_by = user_uri
-                old.deleted_at = now
-                old.modified_at = now_ns
-                old.edit_history = list(old.edit_history) + [
-                    EditEvent(
-                        updated_by=user_uri,
-                        updated_at=now,
-                        changed_properties=[NS_GCO.uristr("is_deleted")],
-                    )
-                ]
-                events.append(EventLog.from_sample_update(old))
-                written += [copy, old]
-                moved.append((i, new_ids[i]))
-
-            session.flush()
-            replace_sample_elements(session, written)
-            session.add_all(events)
+            moved = (
+                self.fn__move_samples(session, paper, sample_ids, target_id, user_uri)
+                if sample_ids
+                else []
+            )
+            for (site, snapshot), row in zip(removed, rows):
+                site.set_id(row.id)
+                site_service.fn__update(session, site, snapshot, edited_by=user_uri)
             session.commit()
         return moved
 
