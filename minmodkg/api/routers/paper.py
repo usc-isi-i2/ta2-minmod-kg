@@ -29,8 +29,14 @@ from minmodkg.api.models.public_mineral_site import (
 from minmodkg.api.models.public_sample import OutputPublicSample
 from minmodkg.api.routers.mineral_site import _validate_site
 from minmodkg.models.kg.reference import Document, Reference
+from minmodkg.models.kgrel.mineral_site import MineralSiteAndInventory
 from minmodkg.models.kgrel.paper import GEOCHEM_USER_URI, Paper
 from minmodkg.config import GEOCHEM_ENTITY_DIR, GEOCHEM_JSONLD_DIR
+from minmodkg.services.mineral_site import (
+    ArgumentError,
+    ExpiredSnapshotIdError,
+    MineralSiteService,
+)
 from minmodkg.services.paper import (
     InvalidMoveError,
     NotInPaperError,
@@ -66,6 +72,17 @@ RECORD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$")
 class MoveSamples(BaseModel):
     sample_ids: list[InternalID]
     target_site_id: InternalID
+
+
+class SplitDeposit(BaseModel):
+    keep: Optional[dict] = None
+    new: list[dict]
+
+
+class MergeDeposits(BaseModel):
+    site_ids: list[InternalID]
+    target: Optional[InternalID] = None
+    site: Optional[dict] = None
 
 
 def paper_dict(paper: Paper, modified_at: int) -> dict:
@@ -265,18 +282,13 @@ def get_paper_samples(
     return {"total": total, "items": items}
 
 
-@router.post("/papers/{paper_id}/deposits", status_code=status.HTTP_201_CREATED)
-def add_deposit(
-    paper_id: str,
-    body: Annotated[dict, Body()],
-    paper_service: PaperServiceDep,
-    user: CurrentUserDep,
-):
-    """Add a deposit to the paper. The body is a mineral site as for
-    PUT /mineral-sites/{id}; source_id and the owner come from the paper.
-    record_id defaults to the slug of `name`."""
-    paper = get_paper_or_404(paper_service, paper_id)
-    record_id = body.get("record_id")
+def paper_site(
+    paper: Paper, body: dict, user_uri: str, record_id: Optional[str] = None
+) -> MineralSiteAndInventory:
+    """A geochem-hmi site of the paper from a request body shaped as for PUT
+    /mineral-sites/{id}; source_id and the owner come from the paper, and
+    record_id, unless given, from the body or the slug of `name`."""
+    record_id = record_id or body.get("record_id")
     if not record_id and isinstance(body.get("name"), str):
         record_id = slugify(body["name"])
     if not isinstance(record_id, str) or not RECORD_ID.match(record_id):
@@ -300,12 +312,180 @@ def add_deposit(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)
         )
     _validate_site(site, one_document=True)
-    new_site = site.to_kgrel(GEOCHEM_USER_URI, editor_uri=user.get_uri())
+    return site.to_kgrel(GEOCHEM_USER_URI, editor_uri=user_uri)
+
+
+def paper_deposit_or_404(
+    paper_service: PaperService, paper: Paper, site_id: InternalID
+) -> MineralSiteAndInventory:
+    site = MineralSiteService(paper_service.engine).find_by_id(site_id)
+    if (
+        site is None
+        or site.ms.source_id != paper.source_id
+        or site.ms.created_by != GEOCHEM_USER_URI
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"{site_id!r} is not a deposit of paper {paper.paper_id!r}",
+        )
+    return site
+
+
+def removed_version(
+    paper: Paper, site: MineralSiteAndInventory, user_uri: str
+) -> MineralSiteAndInventory:
+    """The deposit as it is now, marked removed."""
+    body = {**site.ms.to_kg().to_dict(), "is_deleted": True}
+    return paper_site(paper, body, user_uri, site.ms.record_id)
+
+
+@router.post("/papers/{paper_id}/deposits", status_code=status.HTTP_201_CREATED)
+def add_deposit(
+    paper_id: str,
+    body: Annotated[dict, Body()],
+    paper_service: PaperServiceDep,
+    user: CurrentUserDep,
+):
+    """Add a deposit to the paper. The body is a mineral site as for
+    PUT /mineral-sites/{id}; source_id and the owner come from the paper.
+    record_id defaults to the slug of `name`."""
+    paper = get_paper_or_404(paper_service, paper_id)
+    new_site = paper_site(paper, body, user.get_uri())
     try:
         paper_service.add_deposit(paper, new_site)
     except PaperConflictError as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except ArgumentError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     return OutputPublicMineralSite.from_kgrel(new_site).to_dict()
+
+
+@router.post("/papers/{paper_id}/deposits/merge")
+def merge_deposits(
+    paper_id: str,
+    body: MergeDeposits,
+    paper_service: PaperServiceDep,
+    user: CurrentUserDep,
+    snapshot_id: Annotated[Optional[int], Query()] = None,
+):
+    """Merge deposits of the paper into one, all or none; a split undoes it.
+    With `target`, one of `site_ids` is kept and, when `site` is given,
+    updated from it as PUT /mineral-sites/{id} would; without it, a deposit
+    is added from `site`, or brought back if it was removed. The other
+    deposits are removed, their samples are moved to the target and they
+    leave their MinMod deposit groups. The target goes in the group its
+    dedup_site_uri names (an id from before the merge); without one, a kept
+    target stays where it is. `snapshot_id` is the kept target's."""
+    paper = get_paper_or_404(paper_service, paper_id)
+    if len(set(body.site_ids)) != len(body.site_ids):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="a deposit is listed more than once",
+        )
+    if body.target is not None and body.target not in body.site_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="target must be one of site_ids",
+        )
+    if body.target is None and body.site is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="site is required when there is no target",
+        )
+    current = {i: paper_deposit_or_404(paper_service, paper, i) for i in body.site_ids}
+
+    target = None
+    if body.target is not None:
+        target_id = body.target
+        if body.site is not None:
+            record_id = current[target_id].ms.record_id
+            target = paper_site(paper, body.site, user.get_uri(), record_id)
+    else:
+        assert body.site is not None
+        target = paper_site(paper, body.site, user.get_uri())
+        target_id = target.ms.site_id
+    removed = [
+        (removed_version(paper, site, user.get_uri()), site.ms.modified_at)
+        for i, site in current.items()
+        if i != target_id
+    ]
+
+    try:
+        moved = paper_service.merge(
+            paper,
+            target_id,
+            target,
+            body.target is None,
+            snapshot_id,
+            removed,
+            user.get_uri(),
+        )
+    except NotInPaperError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except (PaperConflictError, ExpiredSnapshotIdError) as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except (InvalidMoveError, ArgumentError) as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    return {
+        "id": target_id,
+        "removed": [site.ms.site_id for site, _ in removed],
+        "moved": [{"from": old, "to": new} for old, new in moved],
+    }
+
+
+@router.post("/papers/{paper_id}/deposits/{site_id}/split")
+def split_deposit(
+    paper_id: str,
+    site_id: InternalID,
+    body: SplitDeposit,
+    paper_service: PaperServiceDep,
+    user: CurrentUserDep,
+    snapshot_id: Annotated[Optional[int], Query()] = None,
+):
+    """Split a deposit of the paper, all or none; a merge undoes it. `keep`
+    updates the original as PUT /mineral-sites/{id} would; without it the
+    original is removed and each of its samples must go to a part. Each part
+    in `new` is added, or brought back if it was removed, and its
+    `sample_ids` are moved to it. The original leaves its MinMod deposit
+    group unless `keep` has a dedup_site_uri; it and each part go in the
+    group their dedup_site_uri names (an id from before the split)."""
+    paper = get_paper_or_404(paper_service, paper_id)
+    current = paper_deposit_or_404(paper_service, paper, site_id)
+    if body.keep is not None:
+        original = paper_site(paper, body.keep, user.get_uri(), current.ms.record_id)
+    else:
+        original = removed_version(paper, current, user.get_uri())
+        snapshot_id = current.ms.modified_at
+    parts = []
+    for part in body.new:
+        sample_ids = part.get("sample_ids") or []
+        if not isinstance(sample_ids, list):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="sample_ids must be a list",
+            )
+        site = {k: v for k, v in part.items() if k != "sample_ids"}
+        parts.append((paper_site(paper, site, user.get_uri()), sample_ids))
+
+    try:
+        moved = paper_service.split(paper, original, snapshot_id, parts, user.get_uri())
+    except NotInPaperError as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except (PaperConflictError, ExpiredSnapshotIdError) as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except (InvalidMoveError, ArgumentError) as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    return {
+        "kept": None if original.ms.is_deleted else site_id,
+        "removed": site_id if original.ms.is_deleted else None,
+        "new": [
+            {
+                "id": site.ms.site_id,
+                "moved": [{"from": old, "to": new} for old, new in pairs],
+            }
+            for (site, _), pairs in zip(parts, moved)
+        ],
+    }
 
 
 @router.post("/papers/{paper_id}/samples/move")
