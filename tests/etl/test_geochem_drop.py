@@ -6,10 +6,11 @@ import zipfile
 from pathlib import Path
 
 import httpx
+import pypdf
 import pytest
 from minmodkg.etl import geochem_drop
 from minmodkg.etl.geochem_catalog import CatalogEntry, DocCatalog, LocalCatalog
-from minmodkg.etl.geochem_drop import cited_supplements, extract, scan
+from minmodkg.etl.geochem_drop import cited_supplements, extract, pdf_text, scan
 from minmodkg.etl.geochem_refresh import print_drop, unpack_supplements
 
 
@@ -35,6 +36,28 @@ def touch(path: Path, text: str = "") -> Path:
 def fake_pdf_text(monkeypatch):
     # a "PDF" here is a text file holding what its first pages would say
     monkeypatch.setattr(geochem_drop, "pdf_text", lambda pdf: pdf.read_text())
+
+
+def test_pdf_text_skips_a_page_pypdf_cannot_parse(monkeypatch, tmp_path):
+    # pypdf stops on a page with too many tokens (a dense figure); the text of
+    # the other pages still identifies the paper
+    class Page:
+        def __init__(self, text):
+            self.text = text
+
+        def extract_text(self):
+            if self.text is None:
+                raise pypdf.errors.LimitReachedError(
+                    "Reached maximum number of tokens per stream."
+                )
+            return self.text
+
+    class Reader:
+        def __init__(self, path):
+            self.pages = [Page("A new genetic model"), Page(None), Page("p. 3")]
+
+    monkeypatch.setattr(pypdf, "PdfReader", Reader)
+    assert pdf_text(tmp_path / "paper.pdf") == "A new genetic model p. 3"
 
 
 def test_shared_doi_and_paper_id_exclude_every_copy(tmp_path):
