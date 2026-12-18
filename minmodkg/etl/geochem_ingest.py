@@ -4,7 +4,8 @@ python -m minmodkg.etl.geochem_ingest <drop_dir> --env-file deploy/geochem-dev/.
 
 Unlike the refresh, nothing else is touched: each paper in the drop replaces
 the paper with the same paper_id, or is added. A paper whose JSON-LD is
-byte-identical to the loaded one is left as it is. Held back, and reported:
+byte-identical to the loaded one is left as it is, unless named with
+--reload (to attach a PDF or supplement found since). Held back, and reported:
 - a paper changed on dev since it was delivered (its file no longer matches
   the digest recorded then; for papers delivered before digests were kept,
   its JSON-LD has an edit_history), since loading it would lose the
@@ -66,11 +67,18 @@ class Plan:
     # drop paper id -> where its JSON-LD goes in the JSON-LD dir
     targets: dict[str, Path] = field(default_factory=dict)
     replaced: list[str] = field(default_factory=list)
+    # identical to the loaded copy, loaded again because --reload names them
+    reloaded: list[str] = field(default_factory=list)
     unchanged: list[str] = field(default_factory=list)
     held: dict[str, str] = field(default_factory=dict)
 
 
-def plan(drop: Drop, jsonld_dir: Path, replace_edited: frozenset[str]) -> Plan:
+def plan(
+    drop: Drop,
+    jsonld_dir: Path,
+    replace_edited: frozenset[str],
+    reload: frozenset[str] = frozenset(),
+) -> Plan:
     """Match the drop's papers to the ones already loaded."""
     loaded: dict[str, tuple[Path, dict]] = {}
     doi_owner: dict[str, str] = {}
@@ -96,7 +104,8 @@ def plan(drop: Drop, jsonld_dir: Path, replace_edited: frozenset[str]) -> Plan:
             continue
         if paper_id in loaded:
             path, old = loaded[paper_id]
-            if path.read_bytes() == b.jsonld.read_bytes():
+            same = path.read_bytes() == b.jsonld.read_bytes()
+            if same and paper_id not in reload:
                 out.unchanged.append(b.paper_id)
                 continue
             key = path.relative_to(jsonld_dir).as_posix()
@@ -109,7 +118,7 @@ def plan(drop: Drop, jsonld_dir: Path, replace_edited: frozenset[str]) -> Plan:
                     f"--replace-edited {paper_id} to overwrite the changes"
                 )
                 continue
-            out.replaced.append(b.paper_id)
+            (out.reloaded if same else out.replaced).append(b.paper_id)
         else:
             path = jsonld_dir / b.jsonld.name
             if path in taken:
@@ -142,6 +151,10 @@ def main(
         Optional[list[str]],
         typer.Option(help="Paper ids to load even though edited on dev"),
     ] = None,
+    reload: Annotated[
+        Optional[list[str]],
+        typer.Option(help="Paper ids to load again even though unchanged"),
+    ] = None,
     backup_root: Annotated[
         Path, typer.Option(help="Each run backs up into a dated dir here")
     ] = Path("~/geochem-refresh-backups").expanduser(),
@@ -172,12 +185,21 @@ def main(
     with tempfile.TemporaryDirectory() as tmp:
         cache = Path(tmp) if check_only else backup_dir / "catalog"
         drop = check(drop_dir, exclude, env_file, catalog, cache, local)
-        p = plan(drop, stack.jsonld_dir, frozenset(replace_edited or []))
+        p = plan(
+            drop,
+            stack.jsonld_dir,
+            frozenset(replace_edited or []),
+            frozenset(reload or []),
+        )
+        for paper_id in sorted(set(reload or []) - {b.paper_id for b in drop.bundles}):
+            typer.secho(f"  --reload {paper_id}: not in the drop", fg="yellow")
         drop.bundles = [b for b in drop.bundles if b.paper_id in p.targets]
-        n_new = len(p.targets) - len(p.replaced)
+        n_new = len(p.targets) - len(p.replaced) - len(p.reloaded)
+        reloaded = f", {len(p.reloaded)} reloaded" if p.reloaded else ""
         typer.echo(
             f"Against the loaded papers: {n_new} new, {len(p.replaced)} replace "
-            f"older copies, {len(p.unchanged)} unchanged, {len(p.held)} held back"
+            f"older copies{reloaded}, {len(p.unchanged)} unchanged, "
+            f"{len(p.held)} held back"
         )
         for paper_id, why in p.held.items():
             typer.secho(f"  held back {paper_id}: {why}", fg="yellow")
@@ -239,7 +261,12 @@ def main(
         drop_dir,
         backup_dir,
         failed,
-        {"held": p.held, "replaced": p.replaced, "unchanged": p.unchanged},
+        {
+            "held": p.held,
+            "replaced": p.replaced,
+            "reloaded": p.reloaded,
+            "unchanged": p.unchanged,
+        },
     )
 
 

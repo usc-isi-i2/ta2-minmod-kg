@@ -137,6 +137,35 @@ def test_identical_papers_are_left_alone(tmp_path):
     assert p.unchanged == ["A"] and p.targets == {} and p.held == {}
 
 
+def test_reload_loads_an_identical_paper_again(tmp_path):
+    loaded = tmp_path / "jsonld"
+    drop_dir = tmp_path / "drop"
+    b = bundle(drop_dir, "A", "10.1/a")
+    (loaded / b.jsonld.name).parent.mkdir(parents=True)
+    (loaded / b.jsonld.name).write_bytes(b.jsonld.read_bytes())
+
+    p = plan(Drop(bundles=[b], excluded={}), loaded, frozenset(), frozenset({"A"}))
+
+    assert p.reloaded == ["A"] and p.replaced == [] and p.unchanged == []
+    assert p.targets == {"A": loaded / b.jsonld.name}
+
+
+def test_reload_does_not_overwrite_changes_on_dev(tmp_path):
+    loaded = tmp_path / "jsonld"
+    path = write(loaded / "geochem_A.canonical.jsonld", paper_id="A", paper_doi="1")
+    record_delivered(loaded, [path])
+    edited = json.dumps({"paper_id": "A", "paper_doi": "1", "deposits": [{}]})
+    path.write_text(edited)
+    drop_dir = tmp_path / "drop"
+    b = bundle(drop_dir, "A", "1")
+    b.jsonld.write_text(edited)
+
+    p = plan(Drop(bundles=[b], excluded={}), loaded, frozenset(), frozenset({"A"}))
+
+    assert list(p.held) == ["A"] and "changed on dev" in p.held["A"]
+    assert p.reloaded == [] and p.targets == {}
+
+
 def test_changes_on_dev_found_by_the_delivered_digest(tmp_path):
     loaded = tmp_path / "jsonld"
     # delivered as is, then a site added on dev: no edit_history, new digest
