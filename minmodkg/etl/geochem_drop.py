@@ -110,9 +110,14 @@ def pdf_text(pdf: Path) -> str:
     # font warnings drown the drop report and don't affect the text check
     logging.getLogger("pypdf").setLevel(logging.ERROR)
     reader = PdfReader(pdf)
-    return " ".join(
-        page.extract_text() or "" for page in reader.pages[:PDF_PAGES_CHECKED]
-    )
+    texts = []
+    for page in reader.pages[:PDF_PAGES_CHECKED]:
+        try:
+            texts.append(page.extract_text() or "")
+        except Exception:
+            # a page past pypdf's parsing limits; the others still count
+            continue
+    return " ".join(texts)
 
 
 class PdfTexts:
